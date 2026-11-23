@@ -1,0 +1,371 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-geist-mono);
+  --font-heading: var(--font-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+  /* RakthSetu custom emergency colors */
+  --color-emergency: var(--emergency);
+  --color-emergency-foreground: var(--emergency-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+}
+
+/* ─── RakthSetu white and soft-pink design system ─────────────────────────── */
+:root {
+  --white: #ffffff;
+  --soft-background: #fdf2f2;
+  --light-pink: #fcd2d0;
+  --primary-red: #e60000;
+  --dark-red: #c90000;
+  --primary-text: #151a23;
+  --secondary-text: #5f6368;
+  --muted-text: #8a8f98;
+  --light-border: #f3dada;
+  --very-light-border: #f8eaea;
+  --table-header: #fff7f7;
+
+  --background: var(--white);
+  --foreground: var(--primary-text);
+  --card: var(--white);
+  --card-foreground: var(--primary-text);
+  --popover: var(--white);
+  --popover-foreground: var(--primary-text);
+  --primary: var(--primary-red);
+  --primary-foreground: var(--white);
+  --secondary: var(--soft-background);
+  --secondary-foreground: var(--primary-text);
+  --muted: var(--soft-background);
+  --muted-foreground: var(--secondary-text);
+  --accent: #fff1f1;
+  --accent-foreground: var(--dark-red);
+  --destructive: var(--dark-red);
+  --border: var(--light-border);
+  --input: var(--light-border);
+  --ring: var(--primary-red);
+  --radius: 1rem;
+
+  --emergency: var(--primary-red);
+  --emergency-foreground: var(--white);
+  --warning: #b7791f;
+  --warning-foreground: var(--primary-text);
+  --success: #18794e;
+  --success-foreground: var(--white);
+
+  --chart-1: var(--primary-red);
+  --chart-2: var(--dark-red);
+  --chart-3: #f06a68;
+  --chart-4: #fcd2d0;
+  --chart-5: #8a2d32;
+  --chart-6: #f3a6a3;
+  --chart-7: #d95d5d;
+  --chart-8: #f8eaea;
+
+  --sidebar: var(--white);
+  --sidebar-foreground: var(--primary-text);
+  --sidebar-primary: var(--primary-red);
+  --sidebar-primary-foreground: var(--white);
+  --sidebar-accent: #fff1f1;
+  --sidebar-accent-foreground: var(--primary-red);
+  --sidebar-border: var(--light-border);
+  --sidebar-ring: var(--primary-red);
+
+  --surface-border: var(--light-border);
+  --surface-glow: 0 8px 30px rgba(252, 185, 181, 0.18), 0 2px 8px rgba(230, 0, 0, 0.04);
+  --surface-glow-hover: 0 12px 35px rgba(252, 185, 181, 0.28), 0 4px 12px rgba(230, 0, 0, 0.06);
+  --button-glow: 0 6px 20px rgba(230, 0, 0, 0.2);
+  --button-glow-hover: 0 8px 25px rgba(230, 0, 0, 0.28);
+  --secondary-button-glow: 0 5px 18px rgba(252, 185, 181, 0.18);
+  --modal-glow: 0 20px 60px rgba(252, 185, 181, 0.3);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply text-foreground antialiased;
+    min-height: 100vh;
+    background: radial-gradient(
+      circle at 50% 20%,
+      var(--white) 0%,
+      var(--white) 45%,
+      var(--soft-background) 75%,
+      var(--light-pink) 100%
+    );
+    background-attachment: fixed;
+  }
+  html {
+    @apply font-sans scroll-smooth;
+    color-scheme: light;
+  }
+}
+
+.surface-card,
+[class~="bg-card"],
+[data-slot="card"],
+.ops-panel {
+  border: 1px solid var(--surface-border);
+  border-radius: 16px;
+  background: var(--white);
+  box-shadow: var(--surface-glow);
+  transition: all 0.25s ease;
+}
+
+.surface-card:hover,
+[class~="bg-card"]:hover,
+[data-slot="card"]:hover,
+.ops-panel:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--surface-glow-hover);
+}
+
+[data-slot="button"].bg-primary {
+  box-shadow: var(--button-glow);
+}
+
+[data-slot="button"].bg-primary:hover {
+  background-color: var(--dark-red);
+  box-shadow: var(--button-glow-hover);
+}
+
+.primary-action {
+  box-shadow: var(--button-glow);
+  transition: all 0.25s ease;
+}
+
+.primary-action:hover {
+  background-color: var(--dark-red);
+  box-shadow: var(--button-glow-hover);
+}
+
+.secondary-action {
+  box-shadow: var(--secondary-button-glow);
+  transition: all 0.25s ease;
+}
+
+[data-slot="button"].border-border.bg-background,
+[data-slot="button"].bg-secondary {
+  box-shadow: var(--secondary-button-glow);
+}
+
+[data-slot="input"],
+[data-slot="select-trigger"],
+input:not([type="checkbox"]):not([type="radio"]),
+select,
+textarea {
+  border-color: var(--light-border);
+  border-radius: 10px;
+  background-color: var(--white);
+  color: var(--primary-text);
+}
+
+[data-slot="input"]:focus-visible,
+[data-slot="select-trigger"]:focus-visible,
+input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  border-color: var(--primary-red);
+  box-shadow: 0 0 0 3px rgba(230, 0, 0, 0.08);
+  outline: none;
+}
+
+[data-slot="table-container"] {
+  overflow: hidden;
+  border: 1px solid var(--light-border);
+  border-radius: 16px;
+  background: var(--white);
+}
+
+table:not([data-slot="table"]) {
+  border: 1px solid var(--light-border);
+  border-collapse: separate;
+  border-spacing: 0;
+  border-radius: 16px;
+  background: var(--white);
+}
+
+[data-slot="table-head"],
+table:not([data-slot="table"]) th {
+  background: var(--table-header);
+}
+
+[data-slot="table-row"],
+table:not([data-slot="table"]) tbody tr {
+  border-color: var(--very-light-border);
+}
+
+[data-slot="table-header"] {
+  background: var(--table-header);
+}
+
+[data-slot="table-row"]:hover {
+  background: #fff9f9;
+}
+
+[data-slot="card-header"],
+[data-slot="card-footer"],
+[data-slot="dialog-footer"] {
+  background: var(--white);
+}
+
+[data-slot="dialog-content"],
+[data-slot="popover-content"],
+[data-slot="dropdown-menu-content"],
+[data-slot="sheet-content"] {
+  border: 1px solid var(--light-border);
+  border-radius: 16px;
+  background: var(--white);
+  box-shadow: var(--modal-glow);
+}
+
+[data-slot="dialog-overlay"],
+[data-slot="sheet-overlay"] {
+  background-color: rgba(21, 26, 35, 0.18);
+}
+
+.status-normal {
+  color: var(--dark-red);
+  border-color: var(--light-border);
+  background: var(--soft-background);
+}
+
+.status-high {
+  color: #9a3412;
+  border-color: #fed7aa;
+  background: #fff7ed;
+}
+
+.status-pending {
+  color: #92400e;
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+
+.app-header {
+  box-shadow: 0 4px 18px rgba(252, 185, 181, 0.1);
+}
+
+.step-marker {
+  border: 1px solid var(--light-border);
+  box-shadow: 0 4px 14px rgba(252, 185, 181, 0.18);
+}
+
+.floating-avatar {
+  box-shadow: 0 8px 24px rgba(252, 185, 181, 0.24);
+}
+
+/* Emergency pulse animation */
+@keyframes emergency-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+.animate-emergency-pulse {
+  animation: emergency-pulse 2s ease-in-out infinite;
+}
+
+/* Critical glow for emergency indicators */
+@keyframes critical-glow {
+  0%, 100% { box-shadow: 0 0 4px 0 rgba(230, 0, 0, 0.25); }
+  50% { box-shadow: 0 0 10px 2px rgba(230, 0, 0, 0.4); }
+}
+
+.animate-critical-glow {
+  animation: critical-glow 3s ease-in-out infinite;
+}
+
+/* Status dot pulse */
+@keyframes dot-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.5); opacity: 0.3; }
+}
+
+.animate-dot-pulse {
+  animation: dot-pulse 2s ease-in-out infinite;
+}
+
+/* Custom scrollbar — light healthcare style */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track { background: var(--soft-background); }
+
+::-webkit-scrollbar-thumb { background: var(--light-border); border-radius: 3px; }
+
+::-webkit-scrollbar-thumb:hover { background: var(--light-pink); }
+
+/* Leaflet map container — light style */
+.leaflet-container {
+  background: var(--soft-background) !important;
+  border-radius: var(--radius);
+}
+
+@layer utilities {
+  .ops-panel {
+    @apply border border-border bg-card shadow-sm;
+  }
+  .ops-kicker {
+    @apply text-[0.68rem] font-semibold uppercase tracking-[0.14em] text-muted-foreground;
+  }
+  .focus-control {
+    @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background;
+  }
+  /* Status badges with accessible text labels */
+  .status-available  { @apply text-emerald-700 bg-emerald-50 border-emerald-200; }
+  .status-unavailable{ @apply text-muted-foreground bg-muted border-border; }
+  .status-critical   { @apply text-red-700    bg-red-50     border-red-200;    }
+  .status-high       { @apply text-orange-700 bg-orange-50  border-orange-200; }
+  .status-normal     { @apply text-accent-foreground bg-accent border-border; }
+  .status-pending    { @apply text-amber-700  bg-amber-50   border-amber-200;  }
+}
+
+@media (max-width: 767px) {
+  .dashboard-main { margin-left: 0 !important; padding: 1rem !important; padding-bottom: 5.5rem !important; }
+}

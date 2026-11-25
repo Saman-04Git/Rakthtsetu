@@ -11,6 +11,8 @@ import { Match } from '../src/models/Match.ts';
 import { Reservation } from '../src/models/Reservation.ts';
 import { Notification } from '../src/models/Notification.ts';
 import { AuditLog } from '../src/models/AuditLog.ts';
+import { RefreshFamily } from '../src/models/RefreshFamily.ts';
+import { createRefreshFamily } from '../src/lib/auth/refresh-family.ts';
 
 for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
   const separator = line.indexOf('=');
@@ -50,6 +52,7 @@ const createdIds = {
   inventory: [] as mongoose.Types.ObjectId[],
   requests: [] as mongoose.Types.ObjectId[],
   matches: [] as mongoose.Types.ObjectId[],
+  refreshFamilies: [] as string[],
 };
 
 async function requireDatabase(t: { skip: (reason?: string) => void }) {
@@ -180,17 +183,25 @@ async function cleanup() {
   await Inventory.deleteMany({ _id: { $in: createdIds.inventory } });
   await BloodBank.deleteMany({ _id: { $in: createdIds.banks } });
   await Hospital.deleteMany({ _id: { $in: createdIds.hospitals } });
+  await RefreshFamily.deleteMany({ familyId: { $in: createdIds.refreshFamilies } });
   await User.deleteMany({ _id: { $in: createdIds.users } });
 }
 
-async function getIncomingMatch(fixture: Awaited<ReturnType<typeof createFixture>>) {
-  const token = await signAccessToken({
-    userId: fixture.user._id.toString(),
-    email: fixture.user.email,
-    role: 'BLOOD_BANK',
-    name: fixture.user.name,
-    verificationStatus: 'VERIFIED',
+async function makeToken(user: InstanceType<typeof User>) {
+  const family = await createRefreshFamily(user._id, user.__v);
+  createdIds.refreshFamilies.push(family.sessionId);
+  return signAccessToken({
+    userId: user._id.toString(),
+    sessionId: family.sessionId,
+    email: user.email,
+    role: user.role,
+    name: user.name,
+    verificationStatus: user.verificationStatus,
   });
+}
+
+async function getIncomingMatch(fixture: Awaited<ReturnType<typeof createFixture>>) {
+  const token = await makeToken(fixture.user);
   const { NextRequest } = await import('next/server');
   const response = await getIncomingMatches(
     new NextRequest('http://localhost/api/matches?status=NOTIFIED,PENDING', {
@@ -257,13 +268,7 @@ test('Belagavi hospital request routes once to eligible bank and persists respon
     first.request.matchCount = 0;
     await first.request.save();
 
-    const token = await signAccessToken({
-      userId: bankUser._id.toString(),
-      email: bankUser.email,
-      role: 'BLOOD_BANK',
-      name: bankUser.name,
-      verificationStatus: 'VERIFIED',
-    });
+    const token = await makeToken(bankUser);
     const { NextRequest } = await import('next/server');
     const requestMatches = async (query: string) => {
       const request = new NextRequest(`http://localhost/api/matches${query}`, {

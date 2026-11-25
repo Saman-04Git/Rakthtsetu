@@ -14,9 +14,15 @@ export const PATCH = withAuth(async (req, context) => {
         { status: 409 }
       );
     }
-    const data = await advanceResponseWorkflow(id, status as RequestStatus, context.user.userId);
+    const data = await advanceResponseWorkflow(
+      id,
+      status as RequestStatus,
+      context.user.userId,
+      context.user.role === 'ADMIN'
+    );
     return NextResponse.json({ success: true, data });
   } catch (error: any) {
-    return NextResponse.json({ success: false, message: error.message }, { status: 400 });
+    const status = error.name === 'AuthorizationError' ? 403 : 400;
+    return NextResponse.json({ success: false, message: error.message }, { status });
   }
 }, { roles: ['HOSPITAL', 'ADMIN'] });

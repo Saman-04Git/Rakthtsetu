@@ -11,19 +11,47 @@ export const POST = withAuth(async (req, context) => {
   try {
     const parsed = schema.safeParse(await req.json());
     if (!parsed.success) return NextResponse.json({ success: false, message: 'emergencyRequestId and reason are required' }, { status: 400 });
-    const reservation = await Reservation.findOne({
-      ...(parsed.data.reservationId ? { _id: parsed.data.reservationId } : { emergencyRequestId: parsed.data.emergencyRequestId }),
-      status: 'ACTIVE',
-    });
-    if (!reservation) return NextResponse.json({ success: false, message: 'No active reservation found' }, { status: 404 });
-    if (context.user.role === 'BLOOD_BANK') {
-      const owned = await BloodBank.findOne({ _id: reservation.bloodBankId, userId: context.user.userId });
-      if (!owned) return NextResponse.json({ success: false, message: 'Forbidden' }, { status: 403 });
+
+    const isBloodBank = context.user.role === 'BLOOD_BANK';
+    const bloodBank = isBloodBank
+      ? await BloodBank.findOne({ userId: context.user.userId }).select('_id')
+      : null;
+    if (isBloodBank && !bloodBank) {
+      return NextResponse.json({ success: false, message: 'Blood bank profile not found' }, { status: 404 });
     }
+
+    const reservationFilter = parsed.data.reservationId
+      ? { _id: parsed.data.reservationId }
+      : { emergencyRequestId: parsed.data.emergencyRequestId };
+    const reservations = await Reservation.find({
+      ...reservationFilter,
+      status: 'ACTIVE',
+      ...(bloodBank ? { bloodBankId: bloodBank._id } : {}),
+    });
+    if (reservations.length === 0) {
+      if (bloodBank) {
+        const otherBankReservation = await Reservation.exists({
+          ...reservationFilter,
+          status: 'ACTIVE',
+          bloodBankId: { $exists: true, $ne: bloodBank._id },
+        });
+        if (otherBankReservation) {
+          return NextResponse.json({ success: false, message: 'Forbidden' }, { status: 403 });
+        }
+      }
+      return NextResponse.json({ success: false, message: 'No active reservation found' }, { status: 404 });
+    }
+
+    const reservation = reservations[0];
     const released = await releaseRequestReservations(reservation.emergencyRequestId.toString(), parsed.data.reason, {
       userId: context.user.userId,
       userName: context.user.name,
-    });
+    }, bloodBank
+      ? {
+          bloodBankId: bloodBank._id.toString(),
+          reservationIds: reservations.map((activeReservation) => activeReservation._id.toString()),
+        }
+      : undefined);
     return NextResponse.json({ success: true, data: released });
   } catch (error: any) {
     return NextResponse.json({ success: false, message: error.message }, { status: 409 });

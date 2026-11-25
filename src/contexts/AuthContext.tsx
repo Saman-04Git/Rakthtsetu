@@ -2,6 +2,16 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { IUser, UserRole } from '@/types';
+import { requestLogout } from '@/lib/auth/logout-client';
+import { requestSessionRefresh } from '@/lib/auth/refresh-client';
+import {
+  notifyLogoutAcrossTabs,
+  subscribeToLogoutAcrossTabs,
+} from '@/lib/auth/auth-tab-sync';
+
+const SESSION_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+const SESSION_REFRESH_RETRY_MS = 60 * 1000;
+type UserRefreshResult = 'authenticated' | 'unauthenticated' | 'unavailable';
 
 interface AuthContextType {
   user: IUser | null;
@@ -15,8 +25,8 @@ interface AuthContextType {
     role: UserRole;
     profile: Record<string, unknown>;
   }) => Promise<{ success: boolean; message?: string }>;
-  logout: () => Promise<void>;
-  refreshUser: () => Promise<void>;
+  logout: () => Promise<{ success: boolean; message?: string }>;
+  refreshUser: (renewSession?: boolean) => Promise<UserRefreshResult>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -29,29 +39,162 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
    * Canonical user refresh — always fetches from /api/auth/me which returns
    * the full IUser shape from the database (including profileId, verificationStatus, etc.)
    */
-  const refreshUser = useCallback(async () => {
+  const refreshUser = useCallback(async (renewSession = false) => {
     try {
-      const res = await fetch('/api/auth/me');
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
-          setUser(data.data.user);
-        } else {
+      let response = await fetch('/api/auth/me', { cache: 'no-store' });
+      let refreshed = false;
+
+      if (response.status === 401) {
+        const outcome = await requestSessionRefresh();
+        if (outcome === 'unauthorized') {
           setUser(null);
+          return 'unauthenticated';
         }
-      } else {
-        setUser(null);
+        if (outcome === 'unavailable') return 'unavailable';
+        refreshed = true;
+        response = await fetch('/api/auth/me', { cache: 'no-store' });
       }
+
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          setUser(null);
+          return 'unauthenticated';
+        }
+        return 'unavailable';
+      }
+
+      const data = await response.json();
+      if (!data.success) {
+        setUser(null);
+        return 'unauthenticated';
+      }
+      setUser(data.data.user);
+
+      if (renewSession && !refreshed) {
+        const outcome = await requestSessionRefresh();
+        if (outcome === 'unauthorized') {
+          setUser(null);
+          return 'unauthenticated';
+        }
+        if (outcome === 'unavailable') return 'unavailable';
+
+        const renewedResponse = await fetch('/api/auth/me', { cache: 'no-store' });
+        if (!renewedResponse.ok) {
+          if (
+            renewedResponse.status === 401 ||
+            renewedResponse.status === 403 ||
+            renewedResponse.status === 404
+          ) {
+            setUser(null);
+            return 'unauthenticated';
+          }
+          return 'unavailable';
+        }
+
+        const renewedData = await renewedResponse.json();
+        if (!renewedData.success) {
+          setUser(null);
+          return 'unauthenticated';
+        }
+        setUser(renewedData.data.user);
+      }
+
+      return 'authenticated';
     } catch {
-      setUser(null);
+      return 'unavailable';
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    refreshUser();
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryScheduled = false;
+
+    const bootstrap = async () => {
+      const result = await refreshUser(true);
+      if (cancelled) return;
+
+      if (result === 'unavailable' && !retryScheduled) {
+        retryScheduled = true;
+        retryTimer = setTimeout(() => {
+          void bootstrap();
+        }, SESSION_REFRESH_RETRY_MS);
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, [refreshUser]);
+
+  const isAuthenticated = user !== null;
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
+    let cancelled = false;
+    let retryUsed = false;
+    let timer: ReturnType<typeof setTimeout>;
+
+    const schedule = (delay: number) => {
+      timer = setTimeout(() => {
+        void renewSession();
+      }, delay);
+    };
+
+    const renewSession = async () => {
+      const outcome = await requestSessionRefresh();
+      if (cancelled) return;
+
+      if (outcome === 'unauthorized') {
+        setUser(null);
+      } else if (outcome === 'refreshed') {
+        retryUsed = false;
+        schedule(SESSION_REFRESH_INTERVAL_MS);
+      } else if (!retryUsed) {
+        retryUsed = true;
+        schedule(SESSION_REFRESH_RETRY_MS);
+      } else {
+        retryUsed = false;
+        schedule(SESSION_REFRESH_INTERVAL_MS);
+      }
+    };
+
+    schedule(SESSION_REFRESH_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
+    let lastAttemptAt = 0;
+    const refreshWhenVisible = () => {
+      if (
+        document.visibilityState !== 'visible' ||
+        Date.now() - lastAttemptAt < SESSION_REFRESH_RETRY_MS
+      ) return;
+
+      lastAttemptAt = Date.now();
+      void refreshUser();
+    };
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => document.removeEventListener('visibilitychange', refreshWhenVisible);
+  }, [isAuthenticated, refreshUser]);
+
+  useEffect(
+    () =>
+      subscribeToLogoutAcrossTabs(() => {
+        setUser(null);
+      }),
+    []
+  );
 
   const login = async (email: string, password: string) => {
     try {
@@ -102,11 +245,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
-    try {
-      await fetch('/api/auth/logout', { method: 'POST' });
-    } finally {
+    const result = await requestLogout();
+    if (result.success) {
       setUser(null);
+      notifyLogoutAcrossTabs();
     }
+    return result;
   };
 
   return (

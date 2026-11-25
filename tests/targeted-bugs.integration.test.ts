@@ -14,6 +14,8 @@ import { User, type IUserDocument } from '../src/models/User.ts';
 import { Verification } from '../src/models/Verification.ts';
 import { Hospital } from '../src/models/Hospital.ts';
 import { AuditLog } from '../src/models/AuditLog.ts';
+import { RefreshFamily } from '../src/models/RefreshFamily.ts';
+import { createRefreshFamily } from '../src/lib/auth/refresh-family.ts';
 
 for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
   const separator = line.indexOf('=');
@@ -72,6 +74,7 @@ const created = {
   matchIds: [] as mongoose.Types.ObjectId[],
   inventoryIds: [] as mongoose.Types.ObjectId[],
   verificationIds: [] as mongoose.Types.ObjectId[],
+  refreshFamilyIds: [] as string[],
 };
 
 async function requireDatabase(t: { skip: (reason?: string) => void }) {
@@ -229,8 +232,11 @@ async function makeMatch(
 }
 
 async function makeToken(user: InstanceType<typeof User>) {
+  const family = await createRefreshFamily(user._id, user.__v);
+  created.refreshFamilyIds.push(family.sessionId);
   return signAccessToken({
     userId: user._id.toString(),
+    sessionId: family.sessionId,
     email: user.email,
     role: user.role,
     name: user.name,
@@ -260,6 +266,7 @@ async function callApi(
 
 async function cleanup() {
   if (mongoose.connection.readyState !== 1) return;
+  await RefreshFamily.deleteMany({ familyId: { $in: created.refreshFamilyIds } });
   await Notification.deleteMany({ $or: [
     { userId: { $in: created.userIds } },
     { referenceId: { $in: created.matchIds } },
@@ -350,7 +357,8 @@ test('donor verification starts pending and the admin workflow persists and expo
     );
     assert.equal(unauthorized.status, 403);
 
-    for (const status of ['VERIFIED', 'REJECTED'] as const) {
+    let donorSessionRevoked = false;
+    for (const status of ['VERIFIED', 'REJECTED', 'VERIFIED'] as const) {
       const result = await callApi(
         patchVerification,
         '/api/admin/verification',
@@ -365,7 +373,19 @@ test('donor verification starts pending and the admin workflow persists and expo
       ]);
       assert.equal(savedUser?.verificationStatus, status);
       assert.equal(savedVerification?.status, status);
+      if (status === 'REJECTED') donorSessionRevoked = true;
+      assert.equal(
+        await RefreshFamily.countDocuments({ userId: donorUser._id, revokedAt: null }),
+        donorSessionRevoked ? 0 : 1
+      );
     }
+
+    const revokedSession = await callApi(
+      getDonorDashboard,
+      '/api/donor/dashboard',
+      donorToken
+    );
+    assert.equal(revokedSession.status, 401);
   } finally {
     await cleanup();
   }

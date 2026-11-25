@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/contexts/AuthContext';
@@ -9,7 +9,6 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { 
   CheckCircle, 
-  XCircle, 
   Clock, 
   MapPin, 
   Droplets, 
@@ -25,6 +24,11 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { IEmergencyRequest, IMatch } from '@/types';
 import { formatTime, formatDate, elapsedTime } from '@/lib/utils/date';
 import { SEVERITY_CONFIG, COMPONENT_LABELS } from '@/lib/engine/compatibility';
+import {
+  EMERGENCY_POLL_INTERVAL_MS,
+  EmergencyPollingGuard,
+  isAbortError,
+} from '@/lib/utils/emergency-polling';
 
 export default function EmergencyDetailPage() {
   const params = useParams();
@@ -36,61 +40,85 @@ export default function EmergencyDetailPage() {
   const [matches, setMatches] = useState<IMatch[]>([]);
   const [timeline, setTimeline] = useState<Array<{ _id: string; action: string; description: string; createdAt: string }>>([]);
   const [loading, setLoading] = useState(true);
+  const [pollingGuard] = useState(() => new EmergencyPollingGuard(id));
 
-  const fetchEmergency = async () => {
+  const fetchEmergency = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`/api/emergencies/${id}`);
+      const res = await fetch(`/api/emergencies/${id}`, { signal });
       if (res.ok) {
         const data = await res.json();
-        if (data.success) {
+        if (data.success && pollingGuard.isResponseCurrent(id)) {
           setEmergency(data.data);
         }
       }
     } catch (error) {
+      if (isAbortError(error)) return;
       console.error('Failed to fetch emergency:', error);
     }
-  };
+  }, [id, pollingGuard]);
 
-  const fetchMatches = async () => {
+  const fetchMatches = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`/api/emergencies/${id}/matches`);
+      const res = await fetch(`/api/emergencies/${id}/matches`, { signal });
       if (res.ok) {
         const data = await res.json();
-        if (data.success) {
+        if (data.success && pollingGuard.isResponseCurrent(id)) {
           setMatches(data.data);
         }
       }
     } catch (error) {
+      if (isAbortError(error)) return;
       console.error('Failed to fetch matches:', error);
     }
-  };
+  }, [id, pollingGuard]);
 
-  const fetchTimeline = async () => {
-    const res = await fetch(`/api/emergencies/${id}/timeline`);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success) setTimeline(data.data);
+  const fetchTimeline = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await fetch(`/api/emergencies/${id}/timeline`, { signal });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && pollingGuard.isResponseCurrent(id)) setTimeline(data.data);
+      }
+    } catch (error) {
+      if (isAbortError(error)) return;
+      console.error('Failed to fetch timeline:', error);
     }
-  };
+  }, [id, pollingGuard]);
 
   useEffect(() => {
-    const loadAll = async () => {
+    pollingGuard.setActiveEmergencyId(id);
+    setLoading(true);
+    setEmergency(null);
+    setMatches([]);
+    setTimeline([]);
+
+    const pollEmergency = async () => {
+      const controller = pollingGuard.beginPoll(id);
+      if (!controller) return;
+
       try {
-        await Promise.all([fetchEmergency(), fetchMatches(), fetchTimeline()]);
+        await Promise.all([
+          fetchEmergency(controller.signal),
+          fetchMatches(controller.signal),
+          fetchTimeline(controller.signal),
+        ]);
       } finally {
-        setLoading(false);
+        pollingGuard.finishPoll(controller);
       }
     };
-    void loadAll();
+    void pollEmergency().finally(() => {
+      if (pollingGuard.isResponseCurrent(id)) setLoading(false);
+    });
 
     const interval = setInterval(() => {
-      void fetchEmergency();
-      void fetchMatches();
-      void fetchTimeline();
-    }, 5000);
+      void pollEmergency();
+    }, EMERGENCY_POLL_INTERVAL_MS);
 
-    return () => clearInterval(interval);
-  }, [id]);
+    return () => {
+      clearInterval(interval);
+      pollingGuard.setActiveEmergencyId(null);
+    };
+  }, [id, pollingGuard, fetchEmergency, fetchMatches, fetchTimeline]);
 
   const handleRunMatching = () => {
     router.push(`/emergencies/${id}/matching`);

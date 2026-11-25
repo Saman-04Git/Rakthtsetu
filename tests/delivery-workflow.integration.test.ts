@@ -10,6 +10,8 @@ import { EmergencyRequest } from '../src/models/EmergencyRequest.ts';
 import { Match } from '../src/models/Match.ts';
 import { Reservation } from '../src/models/Reservation.ts';
 import { Notification } from '../src/models/Notification.ts';
+import { RefreshFamily } from '../src/models/RefreshFamily.ts';
+import { createRefreshFamily } from '../src/lib/auth/refresh-family.ts';
 
 for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
   const separator = line.indexOf('=');
@@ -21,10 +23,12 @@ for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
 
 let connectToDatabase: typeof import('../src/lib/db/mongodb.ts').connectToDatabase;
 let respondToMatch: typeof import('../src/lib/services/matching.service.ts').respondToMatch;
+let reserveAcceptedMatch: typeof import('../src/lib/services/reservation.service.ts').reserveAcceptedMatch;
 let signAccessToken: typeof import('../src/lib/auth/jwt.ts').signAccessToken;
 let listEmergencies: typeof import('../src/app/api/emergencies/route.ts').GET;
 let updateEmergency: typeof import('../src/app/api/emergencies/[id]/route.ts').PATCH;
 let updateEmergencyStatus: typeof import('../src/app/api/emergencies/[id]/status/route.ts').PATCH;
+let releaseInventoryReservation: typeof import('../src/app/api/inventory/release/route.ts').POST;
 let confirmReceipt: typeof import('../src/app/api/emergencies/[id]/receipt/route.ts').POST;
 let getAnalytics: typeof import('../src/app/api/analytics/route.ts').GET;
 let getCommandCenter: typeof import('../src/app/api/command-center/route.ts').GET;
@@ -35,10 +39,12 @@ async function loadServices() {
   if (servicesLoaded) return;
   ({ connectToDatabase } = await import('../src/lib/db/mongodb.ts'));
   ({ respondToMatch } = await import('../src/lib/services/matching.service.ts'));
+  ({ reserveAcceptedMatch } = await import('../src/lib/services/reservation.service.ts'));
   ({ signAccessToken } = await import('../src/lib/auth/jwt.ts'));
   ({ GET: listEmergencies } = await import('../src/app/api/emergencies/route.ts'));
   ({ PATCH: updateEmergency } = await import('../src/app/api/emergencies/[id]/route.ts'));
   ({ PATCH: updateEmergencyStatus } = await import('../src/app/api/emergencies/[id]/status/route.ts'));
+  ({ POST: releaseInventoryReservation } = await import('../src/app/api/inventory/release/route.ts'));
   ({ POST: confirmReceipt } = await import('../src/app/api/emergencies/[id]/receipt/route.ts'));
   ({ GET: getAnalytics } = await import('../src/app/api/analytics/route.ts'));
   ({ GET: getCommandCenter } = await import('../src/app/api/command-center/route.ts'));
@@ -53,6 +59,7 @@ const createdIds = {
   banks: [] as mongoose.Types.ObjectId[],
   inventory: [] as mongoose.Types.ObjectId[],
   requests: [] as mongoose.Types.ObjectId[],
+  refreshFamilies: [] as string[],
 };
 
 async function requireDatabase(t: { skip: (reason?: string) => void }) {
@@ -67,7 +74,7 @@ async function requireDatabase(t: { skip: (reason?: string) => void }) {
   return true;
 }
 
-async function makeUser(role: 'HOSPITAL' | 'BLOOD_BANK', suffix: string) {
+async function makeUser(role: 'HOSPITAL' | 'BLOOD_BANK' | 'ADMIN', suffix: string) {
   const user = await User.create({
     email: `${prefix}-${suffix}@example.invalid`,
     password: 'integration-test-password',
@@ -129,8 +136,11 @@ async function createRequest(hospital: InstanceType<typeof Hospital>, userId: mo
 }
 
 async function makeToken(user: InstanceType<typeof User>) {
+  const family = await createRefreshFamily(user._id, user.__v);
+  createdIds.refreshFamilies.push(family.sessionId);
   return signAccessToken({
     userId: user._id.toString(),
+    sessionId: family.sessionId,
     email: user.email,
     role: user.role,
     name: user.name,
@@ -168,6 +178,7 @@ async function cleanup() {
   await Inventory.deleteMany({ _id: { $in: createdIds.inventory } });
   await BloodBank.deleteMany({ _id: { $in: createdIds.banks } });
   await Hospital.deleteMany({ _id: { $in: createdIds.hospitals } });
+  await RefreshFamily.deleteMany({ familyId: { $in: createdIds.refreshFamilies } });
   await User.deleteMany({ _id: { $in: createdIds.users } });
 }
 
@@ -238,6 +249,21 @@ test('hospital confirms accepted blood-bank delivery exactly once', async (t) =>
 
     const hospitalToken = await makeToken(hospitalUser);
     const otherHospitalToken = await makeToken(otherHospitalUser);
+    const crossHospitalStatusResponse = await callApi(
+      updateEmergencyStatus,
+      `/api/emergencies/${emergency._id}/status`,
+      otherHospitalToken,
+      'PATCH',
+      { id: emergency._id.toString() },
+      { status: 'CANCELLED', cancellationReason: 'unauthorized cross-hospital update' }
+    );
+    assert.equal(crossHospitalStatusResponse.status, 403);
+    const unchangedEmergency = await EmergencyRequest.findById(emergency._id);
+    const unchangedInventory = await Inventory.findById(inventory._id);
+    assert.equal(unchangedEmergency?.status, 'RESPONSES_RECEIVED');
+    assert.equal(unchangedInventory?.availableUnits, 3);
+    assert.equal(unchangedInventory?.reservedUnits, 3);
+
     const trackerResponse = await callApi(
       listEmergencies,
       '/api/emergencies?limit=100&includeMatches=true',
@@ -372,6 +398,209 @@ test('hospital confirms accepted blood-bank delivery exactly once', async (t) =>
     assert.equal(analytics.data.stats.totalFulfilled, dashboard.data.stats.totalFulfilled);
     assert.equal(dashboard.data.roleDashboard.fulfilledRequests, analytics.data.stats.totalFulfilled);
     assert.ok(analytics.data.stats.totalFulfilled >= 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('blood banks can release only their own reservations and admins can release emergency-wide', async (t) => {
+  if (!(await requireDatabase(t))) return;
+  try {
+    const hospitalUser = await makeUser('HOSPITAL', 'release-hospital-user');
+    const hospital = await makeHospital(hospitalUser._id, 'Release Hospital');
+    const bankAUser = await makeUser('BLOOD_BANK', 'release-bank-a-user');
+    const bankBUser = await makeUser('BLOOD_BANK', 'release-bank-b-user');
+    const adminUser = await makeUser('ADMIN', 'release-admin-user');
+
+    const makeBloodBank = async (userId: mongoose.Types.ObjectId, suffix: string) => {
+      const bank = await BloodBank.create({
+        userId,
+        name: `${prefix} ${suffix}`,
+        licenseNumber: `${prefix}-${suffix}`,
+        type: 'STANDALONE',
+        address: 'Integration Test Address',
+        city: 'Test City',
+        state: 'Test State',
+        pincode: '400001',
+        location: { type: 'Point', coordinates: [72.8777, 19.076] },
+        contactPerson: 'Test Contact',
+        contactPhone: '9999999999',
+        contactEmail: `${prefix}-${suffix}@example.invalid`,
+        operatingHours: '24/7',
+        operationalStatus: 'OPEN',
+        componentCapabilities: ['PRBC'],
+      });
+      createdIds.banks.push(bank._id);
+      return bank;
+    };
+
+    const bankA = await makeBloodBank(bankAUser._id, 'Release Bank A');
+    const bankB = await makeBloodBank(bankBUser._id, 'Release Bank B');
+    const inventoryA = await Inventory.create({
+      bloodBankId: bankA._id,
+      bloodGroup: 'A+',
+      component: 'PRBC',
+      availableUnits: 3,
+      reservedUnits: 0,
+      totalUnits: 3,
+      lastUpdated: new Date(),
+    });
+    const inventoryB = await Inventory.create({
+      bloodBankId: bankB._id,
+      bloodGroup: 'A+',
+      component: 'PRBC',
+      availableUnits: 6,
+      reservedUnits: 0,
+      totalUnits: 6,
+      lastUpdated: new Date(),
+    });
+    createdIds.inventory.push(inventoryA._id, inventoryB._id);
+
+    const emergency = await createRequest(hospital, hospitalUser._id, 'release-scope', 'RESOURCES_NOTIFIED');
+    const createAcceptedMatch = async (
+      request: InstanceType<typeof EmergencyRequest>,
+      bank: InstanceType<typeof BloodBank>,
+      user: InstanceType<typeof User>,
+      rank: number
+    ) => Match.create({
+      emergencyRequestId: request._id,
+      resourceType: 'BLOOD_BANK',
+      resourceId: bank._id,
+      resourceUserId: user._id,
+      score: 90,
+      rank,
+      factors: { compatibilityScore: 100, availabilityScore: 100, distanceScore: 90, verificationScore: 100, responseReliabilityScore: 60, urgencyScore: 70 },
+      compatibilityType: 'EXACT',
+      distanceKm: rank,
+      availableQuantity: 3,
+      isVerified: true,
+      reasons: ['reservation release ownership test'],
+      status: 'ACCEPTED',
+    });
+
+    const matchA = await createAcceptedMatch(emergency, bankA, bankAUser, 1);
+    const matchB1 = await createAcceptedMatch(emergency, bankB, bankBUser, 2);
+    const matchB2 = await createAcceptedMatch(emergency, bankB, bankBUser, 3);
+    const reservationA = await reserveAcceptedMatch(matchA._id.toString(), {
+      userId: bankAUser._id.toString(),
+      userName: bankAUser.name,
+    });
+    const reservationB1 = await reserveAcceptedMatch(matchB1._id.toString(), {
+      userId: bankBUser._id.toString(),
+      userName: bankBUser.name,
+    });
+    const reservationB2 = await reserveAcceptedMatch(matchB2._id.toString(), {
+      userId: bankBUser._id.toString(),
+      userName: bankBUser.name,
+    });
+
+    const bankAToken = await makeToken(bankAUser);
+    const bankBToken = await makeToken(bankBUser);
+    const adminToken = await makeToken(adminUser);
+    const hospitalToken = await makeToken(hospitalUser);
+
+    const crossBankReservationAttempt = await callApi(
+      releaseInventoryReservation,
+      '/api/inventory/release',
+      bankAToken,
+      'POST',
+      {},
+      { reservationId: reservationB1._id.toString(), reason: 'cross-bank attempt' }
+    );
+    assert.equal(crossBankReservationAttempt.status, 403);
+    assert.equal((await Reservation.findById(reservationB1._id))?.status, 'ACTIVE');
+    assert.equal((await Inventory.findById(inventoryB._id))?.reservedUnits, 6);
+
+    const bankARelease = await callApi(
+      releaseInventoryReservation,
+      '/api/inventory/release',
+      bankAToken,
+      'POST',
+      {},
+      { reservationId: reservationA._id.toString(), reason: 'bank A release' }
+    );
+    assert.equal(bankARelease.status, 200);
+    assert.equal((await Inventory.findById(inventoryA._id))?.availableUnits, 3);
+    assert.equal((await Inventory.findById(inventoryA._id))?.reservedUnits, 0);
+
+    const crossBankEmergencyAttempt = await callApi(
+      releaseInventoryReservation,
+      '/api/inventory/release',
+      bankAToken,
+      'POST',
+      {},
+      { emergencyRequestId: emergency._id.toString(), reason: 'cross-bank emergency attempt' }
+    );
+    assert.equal(crossBankEmergencyAttempt.status, 403);
+    assert.equal((await Reservation.findById(reservationB1._id))?.status, 'ACTIVE');
+    assert.equal((await Reservation.findById(reservationB2._id))?.status, 'ACTIVE');
+
+    const bankBRelease = await callApi(
+      releaseInventoryReservation,
+      '/api/inventory/release',
+      bankBToken,
+      'POST',
+      {},
+      { reservationId: reservationB1._id.toString(), reason: 'bank B release' }
+    );
+    assert.equal(bankBRelease.status, 200);
+    assert.equal((await Inventory.findById(inventoryB._id))?.availableUnits, 3);
+    assert.equal((await Inventory.findById(inventoryB._id))?.reservedUnits, 3);
+
+    const adminReleases = await Promise.all([
+      callApi(
+        releaseInventoryReservation,
+        '/api/inventory/release',
+        adminToken,
+        'POST',
+        {},
+        { emergencyRequestId: emergency._id.toString(), reason: 'admin emergency-wide release' }
+      ),
+      callApi(
+        releaseInventoryReservation,
+        '/api/inventory/release',
+        adminToken,
+        'POST',
+        {},
+        { emergencyRequestId: emergency._id.toString(), reason: 'admin emergency-wide release' }
+      ),
+    ]);
+    assert.ok(adminReleases.some((response) => response.status === 200));
+    assert.ok(adminReleases.every((response) => [200, 404, 409].includes(response.status)));
+    assert.equal((await Reservation.findById(reservationB2._id))?.status, 'RELEASED');
+    assert.equal((await Inventory.findById(inventoryB._id))?.availableUnits, 6);
+    assert.equal((await Inventory.findById(inventoryB._id))?.reservedUnits, 0);
+
+    const duplicateAdminRelease = await callApi(
+      releaseInventoryReservation,
+      '/api/inventory/release',
+      adminToken,
+      'POST',
+      {},
+      { reservationId: reservationB2._id.toString(), reason: 'duplicate admin release' }
+    );
+    assert.equal(duplicateAdminRelease.status, 404);
+    assert.equal((await Inventory.findById(inventoryB._id))?.availableUnits, 6);
+    assert.equal((await Inventory.findById(inventoryB._id))?.reservedUnits, 0);
+
+    const cancellationRequest = await createRequest(hospital, hospitalUser._id, 'cancel-release-interaction', 'RESOURCES_NOTIFIED');
+    const cancellationMatch = await createAcceptedMatch(cancellationRequest, bankB, bankBUser, 1);
+    const cancellationReservation = await reserveAcceptedMatch(cancellationMatch._id.toString(), {
+      userId: bankBUser._id.toString(),
+      userName: bankBUser.name,
+    });
+    const cancellationResponse = await callApi(
+      updateEmergency,
+      `/api/emergencies/${cancellationRequest._id}`,
+      hospitalToken,
+      'PATCH',
+      { id: cancellationRequest._id.toString() },
+      { status: 'CANCELLED', cancellationReason: 'hospital cancellation integration test' }
+    );
+    assert.equal(cancellationResponse.status, 200);
+    assert.equal((await Reservation.findById(cancellationReservation._id))?.status, 'RELEASED');
+    assert.equal((await Inventory.findById(inventoryB._id))?.availableUnits, 6);
+    assert.equal((await Inventory.findById(inventoryB._id))?.reservedUnits, 0);
   } finally {
     await cleanup();
   }

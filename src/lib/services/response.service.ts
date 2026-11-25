@@ -62,9 +62,20 @@ export async function selectAcceptedMatch(requestId: string, matchId: string, us
   return { request: await EmergencyRequest.findById(request._id), match };
 }
 
-export async function advanceResponseWorkflow(requestId: string, status: RequestStatus, userId: string) {
+export async function advanceResponseWorkflow(
+  requestId: string,
+  status: RequestStatus,
+  userId: string,
+  isAdmin = false
+) {
   await connectToDatabase();
   const request = await getRequest(requestId);
+  if (!isAdmin && request.createdBy.toString() !== userId) {
+    const error = new Error('You do not have access to this request');
+    error.name = 'AuthorizationError';
+    throw error;
+  }
+
   const result = await updateEmergencyStatus(request._id.toString(), status, userId);
   if (status === 'PROCESSING' || status === 'FULFILLED') {
     const match = request.selectedMatchId ? await Match.findById(request.selectedMatchId) : null;

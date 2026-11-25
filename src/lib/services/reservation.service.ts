@@ -190,14 +190,24 @@ export async function reserveAcceptedMatch(
 export async function releaseRequestReservations(
   emergencyRequestId: string,
   reason: string,
-  actor: { userId: string; userName: string }
+  actor: { userId: string; userName: string },
+  scope?: { bloodBankId: string; reservationIds: string[] }
 ) {
   await connectToDatabase();
   const session = await mongoose.startSession();
   let reservations: InstanceType<typeof Reservation>[] = [];
   try {
     await session.withTransaction(async () => {
-      reservations = await Reservation.find({ emergencyRequestId, status: 'ACTIVE' }).session(session);
+      reservations = await Reservation.find({
+        emergencyRequestId,
+        status: 'ACTIVE',
+        ...(scope
+          ? {
+              bloodBankId: scope.bloodBankId,
+              _id: { $in: scope.reservationIds },
+            }
+          : {}),
+      }).session(session);
       for (const reservation of reservations) {
         await releaseReservationInTransaction(reservation, reason, actor, session);
       }

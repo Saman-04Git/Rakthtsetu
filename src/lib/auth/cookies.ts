@@ -17,9 +17,13 @@ const baseCookieOptions: Partial<ResponseCookie> = {
 
 export async function setAuthCookies(
   accessToken: string,
-  refreshToken: string
+  refreshToken: string,
+  refreshExpiresAt?: Date
 ) {
   const cookieStore = await cookies();
+  const refreshMaxAge = refreshExpiresAt
+    ? Math.max(0, Math.floor((refreshExpiresAt.getTime() - Date.now()) / 1000))
+    : 7 * 24 * 60 * 60;
 
   cookieStore.set(COOKIE_NAMES.ACCESS_TOKEN, accessToken, {
     ...baseCookieOptions,
@@ -28,7 +32,7 @@ export async function setAuthCookies(
 
   cookieStore.set(COOKIE_NAMES.REFRESH_TOKEN, refreshToken, {
     ...baseCookieOptions,
-    maxAge: 7 * 24 * 60 * 60, // 7 days
+    maxAge: refreshMaxAge,
   });
 }
 

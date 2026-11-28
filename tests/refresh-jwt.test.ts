@@ -1,16 +1,57 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { SignJWT } from 'jose';
 
-for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
-  const separator = line.indexOf('=');
-  if (separator > 0 && !line.startsWith('#')) {
-    const key = line.slice(0, separator);
-    if (!process.env[key]) process.env[key] = line.slice(separator + 1);
+test('Proxy-safe access-token verification does not require MongoDB environment', async () => {
+  const environmentNames = [
+    'NODE_ENV',
+    'MONGODB_URI',
+    'MONGODB_TEST_URI',
+    'MONGODB_DEMO_URI',
+    'DEMO_MODE',
+    'SEED_ON_STARTUP',
+    'JWT_REFRESH_SECRET',
+  ] as const;
+  const environment = process.env as Record<string, string | undefined>;
+  const previousEnvironment = new Map<string, string | undefined>(
+    environmentNames.map((name) => [name, environment[name]])
+  );
+  for (const name of environmentNames) delete environment[name];
+  environment.NODE_ENV = 'development';
+
+  try {
+    const { verifyAccessToken } = await import(
+      '../src/lib/auth/access-token-verification.ts'
+    );
+    const accessSecret = process.env.JWT_ACCESS_SECRET;
+    assert.ok(accessSecret);
+    const payload = {
+      userId: randomUUID(),
+      sessionId: randomUUID(),
+      email: 'proxy-test@example.invalid',
+      role: 'DONOR',
+      name: 'Proxy Test',
+      verificationStatus: 'VERIFIED',
+    } as const;
+    const token = await new SignJWT(payload)
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime('15m')
+      .sign(new TextEncoder().encode(accessSecret));
+
+    const verified = await verifyAccessToken(token);
+    assert.equal(verified?.userId, payload.userId);
+    assert.equal(verified?.sessionId, payload.sessionId);
+    assert.equal(verified?.role, payload.role);
+    assert.equal(verified?.verificationStatus, payload.verificationStatus);
+  } finally {
+    for (const [name, value] of previousEnvironment) {
+      if (value === undefined) delete environment[name];
+      else environment[name] = value;
+    }
   }
-}
+});
 
 test('access and refresh JWTs carry session identity and legacy refresh tokens are rejected', async () => {
   const { signAccessToken, signRefreshToken, verifyAccessToken, verifyRefreshToken } =

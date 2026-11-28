@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import mongoose from 'mongoose';
+import { env } from '@/lib/config/env';
+import {
+  isDemoSeedTargetAllowed,
+  MONGODB_DEMO_DATABASE_NAME,
+} from '@/lib/config/mongodb-demo-uri';
 import { connectToDatabase } from '@/lib/db/mongodb';
 import { User } from '@/models/User';
 import { Hospital } from '@/models/Hospital';
@@ -56,17 +61,29 @@ function getRandomElement<T>(arr: T[] | readonly T[]): T {
 }
 
 export async function POST(req: NextRequest) {
-  if (process.env.NODE_ENV !== 'development' || process.env.DEMO_MODE !== 'true') {
+  if (
+    !isDemoSeedTargetAllowed({
+      nodeEnv: env.NODE_ENV,
+      demoMode: env.DEMO_MODE,
+      mongodbDemoUri: env.MONGODB_DEMO_URI,
+    })
+  ) {
     return NextResponse.json({ success: false, message: 'Seeding is disabled outside development demo mode.' }, { status: 403 });
   }
 
-  const seedSecret = process.env.SEED_SECRET;
+  const seedSecret = env.SEED_SECRET;
   if (!seedSecret || req.headers.get('x-seed-secret') !== seedSecret) {
     return NextResponse.json({ success: false, message: 'A valid seed secret is required to trigger demo data seeding.' }, { status: 401 });
   }
 
   try {
     await connectToDatabase();
+    if (mongoose.connection.db?.databaseName !== MONGODB_DEMO_DATABASE_NAME) {
+      return NextResponse.json(
+        { success: false, message: 'Seeding aborted because the connected database identity is not the demo database.' },
+        { status: 503 }
+      );
+    }
 
     // Clear all collections
     await User.deleteMany({});

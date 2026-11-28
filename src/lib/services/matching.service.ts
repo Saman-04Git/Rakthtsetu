@@ -15,6 +15,7 @@ import {
 } from '@/lib/services/reservation.service';
 import { Reservation } from '@/models/Reservation';
 import { findAllocatableInventory, getAllocatableInventoryUnits } from '@/lib/services/inventory.service';
+import { enqueueEmergencyAlertEvent } from '@/lib/services/emergency-alert.service';
 export { rankResources } from '@/lib/engine/matching-policy';
 
 const getAuditLogModel = () => mongoose.models.AuditLog || mongoose.model('AuditLog', new mongoose.Schema({}, { strict: false }));
@@ -429,7 +430,24 @@ export async function runMatchingEngine(emergencyRequestId: string, userId: stri
     ? new Date(Date.now() + request.responseTimeoutMinutes * 60 * 1000)
     : undefined;
   request.matchCount = createdMatches.length;
-  await request.save();
+  if (createdMatches.length > 0 || request.severity !== 'CRITICAL') {
+    await request.save();
+  } else {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        await request.save({ session });
+        await enqueueEmergencyAlertEvent(
+          request._id.toString(),
+          'NO_SUITABLE_RESOURCES',
+          request.escalationLevel,
+          session
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+  }
 
   await deliverMatchNotifications(request, createdMatches);
 
@@ -855,11 +873,35 @@ async function escalateAfterDecline(
   if (acceptedMatch) return;
 
   const message = 'No suitable compatible stock is currently available. The emergency request remains open and escalated.';
-  const escalatedRequest = await EmergencyRequest.findOneAndUpdate(
-    { _id: request._id, matchingMessage: { $ne: message } },
-    { $set: { status: 'ESCALATED', matchingMessage: message }, $inc: { escalationLevel: 1 } },
-    { new: true }
-  );
+  let escalatedRequest: InstanceType<typeof EmergencyRequest> | null = null;
+  if (request.severity === 'CRITICAL') {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        escalatedRequest = await EmergencyRequest.findOneAndUpdate(
+          { _id: request._id, matchingMessage: { $ne: message } },
+          { $set: { status: 'ESCALATED', matchingMessage: message }, $inc: { escalationLevel: 1 } },
+          { new: true, session }
+        );
+        if (escalatedRequest) {
+          await enqueueEmergencyAlertEvent(
+            escalatedRequest._id.toString(),
+            'NO_SUITABLE_RESOURCES',
+            escalatedRequest.escalationLevel,
+            session
+          );
+        }
+      });
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    escalatedRequest = await EmergencyRequest.findOneAndUpdate(
+      { _id: request._id, matchingMessage: { $ne: message } },
+      { $set: { status: 'ESCALATED', matchingMessage: message }, $inc: { escalationLevel: 1 } },
+      { new: true }
+    );
+  }
   if (!escalatedRequest) return;
 
   await createNotification({

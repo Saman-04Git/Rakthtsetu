@@ -1,15 +1,10 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import fs from 'node:fs';
 import mongoose from 'mongoose';
-
-for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
-  const separator = line.indexOf('=');
-  if (separator > 0 && !line.startsWith('#')) {
-    const key = line.slice(0, separator);
-    if (!process.env[key]) process.env[key] = line.slice(separator + 1);
-  }
-}
+import {
+  assertMongoTestConfiguration,
+  assertTestDatabaseIdentity,
+} from './helpers/mongodb-test-setup.ts';
 
 let connectToDatabase: typeof import('../src/lib/db/mongodb.ts').connectToDatabase;
 let createRefreshFamily: typeof import('../src/lib/auth/refresh-family.ts').createRefreshFamily;
@@ -33,23 +28,27 @@ async function loadRefreshFamilies() {
   refreshFamiliesLoaded = true;
 }
 
-async function requireDatabase(t: { skip: (reason?: string) => void }) {
-  try {
-    await loadRefreshFamilies();
-    await connectToDatabase();
-  } catch (error) {
-    const message = error instanceof Error ? `${error.name}: ${error.message}` : 'Unknown MongoDB connection error';
-    t.skip(`MongoDB integration unavailable: ${message}`);
-    return false;
-  }
+async function requireDatabase(_t: { skip: (reason?: string) => void }) {
+  void _t;
+  assertMongoTestConfiguration();
+  await loadRefreshFamilies();
+  await connectToDatabase();
+  await assertTestDatabaseIdentity();
   return true;
 }
 
 after(async () => {
-  if (mongoose.connection.readyState === 1 && familyIds.length > 0) {
-    const { RefreshFamily } = await import('../src/models/RefreshFamily.ts');
-    await RefreshFamily.deleteMany({ familyId: { $in: familyIds } });
+  if (familyIds.length > 0 && mongoose.connection.readyState !== 1) {
+    throw new Error('Cannot clean up MongoDB fixtures without an active test connection.');
   }
+  if (mongoose.connection.readyState === 1) {
+    await assertTestDatabaseIdentity();
+    const { RefreshFamily } = await import('../src/models/RefreshFamily.ts');
+    if (familyIds.length > 0) {
+      await RefreshFamily.deleteMany({ familyId: { $in: familyIds } });
+    }
+  }
+  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
 });
 
 test('refresh reuse revokes only the affected family', async (t) => {

@@ -1,0 +1,32 @@
+services:
+  mongo-demo:
+    image: mongo:8.0.17
+    profiles:
+      - demo
+    command:
+      - mongod
+      - --replSet
+      - rs0
+      - --bind_ip_all
+      - --ipv6
+      - --port
+      - "27019"
+    ports:
+      - "127.0.0.1:27019:27019"
+      - "[::1]:27019:27019"
+    tmpfs:
+      - /data/db
+      - /data/configdb
+    restart: "no"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --host localhost --port 27019 --eval
+          'try { const status = rs.status(); if (status.myState === 1) quit(0); }
+          catch (error) { const result = rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27019"}]}); if (result.ok !== 1) throw error; }
+          quit(1);'
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s

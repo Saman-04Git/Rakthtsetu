@@ -9,10 +9,90 @@
 
 ## Local setup
 
-```bash
-npm install
-npm run dev
+The local demo uses a disposable single-member MongoDB replica set, separate from
+the test database. It binds only to loopback port 27019 and stores database and
+replica-set files in `tmpfs`.
+
+1. Start the demo database from PowerShell:
+
+   ```powershell
+   docker compose -p rakhtsetu-demo -f compose.demo.yaml --profile demo up -d --wait --wait-timeout 90
+   ```
+
+2. In the same PowerShell session, explicitly select the demo database and start
+   the application:
+
+   ```powershell
+   $env:NODE_ENV = 'development'
+   $env:DEMO_MODE = 'true'
+   $env:MONGODB_DEMO_URI = 'mongodb://localhost:27019/rakhtsetu_demo?replicaSet=rs0'
+   npm.cmd run dev
+   ```
+
+Demo mode requires the exact `MONGODB_DEMO_URI` above and does not fall back to
+`MONGODB_URI`, including values loaded from `.env.local`. Missing or invalid demo
+configuration fails closed. Do not overwrite `.env.local`; use local-only JWT and
+seed secrets, and never use production credentials for a demo.
+
+The seed endpoint deletes application collections. It is guarded by development
+demo mode, the exact validated demo URI, the seed secret, and a connected-database
+identity check before any deletion. Do not call it unless the disposable local
+demo database is the intended target.
+
+Stop and remove only the demo container with:
+
+```powershell
+docker compose -p rakhtsetu-demo -f compose.demo.yaml --profile demo down -v
 ```
+
+## Isolated MongoDB integration tests
+
+MongoDB integration tests use a disposable, local single-member replica set. They do
+not load `.env.local` and never use `MONGODB_URI`.
+
+1. Copy the test-only template to `.env.test.local`:
+
+   ```powershell
+   Copy-Item tests\mongodb-test.env.example .env.test.local
+   ```
+
+2. Start the replica set:
+
+   ```powershell
+   docker compose -f compose.test.yaml --profile test up -d --wait --wait-timeout 90
+   ```
+
+3. Run MongoDB-independent tests with `npm test`. Run database integration tests
+   separately with:
+
+   ```powershell
+   npm run test:mongodb
+   ```
+
+   The HTTP security E2E suite uses the same isolated database and test-only
+   environment:
+
+   ```powershell
+   npm run test:security:e2e
+   ```
+
+4. Stop and remove the disposable container:
+
+   ```powershell
+   docker compose -f compose.test.yaml --profile test down
+   ```
+
+The Compose service binds MongoDB only to the host's IPv4/IPv6 loopback addresses,
+uses temporary database storage, and advertises `localhost:27018` as its sole
+`rs0` member. The test URI must target exactly `rakthsetu_test`, use
+`replicaSet=rs0`, and contain no credentials or other options. Integration tests
+fail rather than skip if configuration, replica-set discovery, database identity,
+or cleanup validation fails. Fixture cleanup is limited to IDs recorded by each
+test; tests never drop the database or broadly delete collections. Use synthetic
+test fixtures only.
+
+Do not set `MONGODB_URI` in a test process. If it is present, the test bootstrap
+fails before loading application services. `.env.test.local` is ignored by Git.
 
 ## Environment variables
 

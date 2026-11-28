@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
-import fs from 'node:fs';
 import mongoose from 'mongoose';
+import {
+  assertMongoTestConfiguration,
+  assertTestDatabaseIdentity,
+} from './helpers/mongodb-test-setup.ts';
 import { User } from '../src/models/User.ts';
 import { Hospital } from '../src/models/Hospital.ts';
 import { BloodBank } from '../src/models/BloodBank.ts';
@@ -13,19 +16,12 @@ import { Notification } from '../src/models/Notification.ts';
 import { RefreshFamily } from '../src/models/RefreshFamily.ts';
 import { createRefreshFamily } from '../src/lib/auth/refresh-family.ts';
 
-for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
-  const separator = line.indexOf('=');
-  if (separator > 0 && !line.startsWith('#')) {
-    const key = line.slice(0, separator);
-    if (!process.env[key]) process.env[key] = line.slice(separator + 1);
-  }
-}
-
 let connectToDatabase: typeof import('../src/lib/db/mongodb.ts').connectToDatabase;
 let respondToMatch: typeof import('../src/lib/services/matching.service.ts').respondToMatch;
 let reserveAcceptedMatch: typeof import('../src/lib/services/reservation.service.ts').reserveAcceptedMatch;
 let signAccessToken: typeof import('../src/lib/auth/jwt.ts').signAccessToken;
 let listEmergencies: typeof import('../src/app/api/emergencies/route.ts').GET;
+let getEmergency: typeof import('../src/app/api/emergencies/[id]/route.ts').GET;
 let updateEmergency: typeof import('../src/app/api/emergencies/[id]/route.ts').PATCH;
 let updateEmergencyStatus: typeof import('../src/app/api/emergencies/[id]/status/route.ts').PATCH;
 let releaseInventoryReservation: typeof import('../src/app/api/inventory/release/route.ts').POST;
@@ -42,7 +38,7 @@ async function loadServices() {
   ({ reserveAcceptedMatch } = await import('../src/lib/services/reservation.service.ts'));
   ({ signAccessToken } = await import('../src/lib/auth/jwt.ts'));
   ({ GET: listEmergencies } = await import('../src/app/api/emergencies/route.ts'));
-  ({ PATCH: updateEmergency } = await import('../src/app/api/emergencies/[id]/route.ts'));
+  ({ GET: getEmergency, PATCH: updateEmergency } = await import('../src/app/api/emergencies/[id]/route.ts'));
   ({ PATCH: updateEmergencyStatus } = await import('../src/app/api/emergencies/[id]/status/route.ts'));
   ({ POST: releaseInventoryReservation } = await import('../src/app/api/inventory/release/route.ts'));
   ({ POST: confirmReceipt } = await import('../src/app/api/emergencies/[id]/receipt/route.ts'));
@@ -62,15 +58,12 @@ const createdIds = {
   refreshFamilies: [] as string[],
 };
 
-async function requireDatabase(t: { skip: (reason?: string) => void }) {
-  try {
-    await loadServices();
-    await connectToDatabase();
-  } catch (error) {
-    const message = error instanceof Error ? `${error.name}: ${error.message}` : 'Unknown MongoDB connection error';
-    t.skip(`MongoDB integration unavailable: ${message}`);
-    return false;
-  }
+async function requireDatabase(_t: { skip: (reason?: string) => void }) {
+  void _t;
+  assertMongoTestConfiguration();
+  await loadServices();
+  await connectToDatabase();
+  await assertTestDatabaseIdentity();
   return true;
 }
 
@@ -169,7 +162,13 @@ async function callApi<T extends (request: import('next/server').NextRequest, co
 }
 
 async function cleanup() {
-  if (mongoose.connection.readyState !== 1) return;
+  if (mongoose.connection.readyState !== 1) {
+    if (Object.values(createdIds).some((ids) => ids.length > 0)) {
+      throw new Error('Cannot clean up MongoDB fixtures without an active test connection.');
+    }
+    return;
+  }
+  await assertTestDatabaseIdentity();
   await Notification.deleteMany({ userId: { $in: createdIds.users } });
   await Notification.deleteMany({ referenceId: { $in: createdIds.requests } });
   await Reservation.deleteMany({ emergencyRequestId: { $in: createdIds.requests } });
@@ -181,6 +180,35 @@ async function cleanup() {
   await RefreshFamily.deleteMany({ familyId: { $in: createdIds.refreshFamilies } });
   await User.deleteMany({ _id: { $in: createdIds.users } });
 }
+
+test('emergency detail serializes the populated hospital virtual', async (t) => {
+  if (!(await requireDatabase(t))) return;
+  try {
+    const hospitalUser = await makeUser('HOSPITAL', 'hospital-populate-user');
+    const hospital = await makeHospital(hospitalUser._id, 'Hospital Populate');
+    const request = await createRequest(
+      hospital,
+      hospitalUser._id,
+      'hospital-populate',
+      'RESOURCES_NOTIFIED'
+    );
+    const token = await makeToken(hospitalUser);
+    const response = await callApi(
+      getEmergency,
+      `/api/emergencies/${request._id}`,
+      token,
+      'GET',
+      { id: request._id.toString() }
+    );
+
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.data.hospital._id, hospital._id.toString());
+    assert.equal(body.data.hospital.name, hospital.name);
+  } finally {
+    await cleanup();
+  }
+});
 
 test('hospital confirms accepted blood-bank delivery exactly once', async (t) => {
   if (!(await requireDatabase(t))) return;
@@ -608,5 +636,5 @@ test('blood banks can release only their own reservations and admins can release
 
 after(async () => {
   await cleanup();
-  await mongoose.disconnect().catch(() => undefined);
+  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
 });

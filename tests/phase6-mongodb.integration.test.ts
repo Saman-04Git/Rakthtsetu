@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import fs from 'node:fs';
 import mongoose from 'mongoose';
+import {
+  assertMongoTestConfiguration,
+  assertTestDatabaseIdentity,
+} from './helpers/mongodb-test-setup.ts';
 import { User } from '../src/models/User.ts';
 import { Hospital } from '../src/models/Hospital.ts';
 import { BloodBank } from '../src/models/BloodBank.ts';
@@ -13,14 +16,6 @@ import { Notification } from '../src/models/Notification.ts';
 import { AuditLog } from '../src/models/AuditLog.ts';
 import { RefreshFamily } from '../src/models/RefreshFamily.ts';
 import { createRefreshFamily } from '../src/lib/auth/refresh-family.ts';
-
-for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
-  const separator = line.indexOf('=');
-  if (separator > 0 && !line.startsWith('#')) {
-    const key = line.slice(0, separator);
-    if (!process.env[key]) process.env[key] = line.slice(separator + 1);
-  }
-}
 
 let connectToDatabase: typeof import('../src/lib/db/mongodb.ts').connectToDatabase;
 let respondToMatch: typeof import('../src/lib/services/matching.service.ts').respondToMatch;
@@ -55,15 +50,12 @@ const createdIds = {
   refreshFamilies: [] as string[],
 };
 
-async function requireDatabase(t: { skip: (reason?: string) => void }) {
-  try {
-    await loadServices();
-    await connectToDatabase();
-  } catch (error) {
-    const message = error instanceof Error ? `${error.name}: ${error.message}` : 'Unknown MongoDB connection error';
-    t.skip(`MongoDB integration unavailable: ${message}`);
-    return false;
-  }
+async function requireDatabase(_t: { skip: (reason?: string) => void }) {
+  void _t;
+  assertMongoTestConfiguration();
+  await loadServices();
+  await connectToDatabase();
+  await assertTestDatabaseIdentity();
   return true;
 }
 
@@ -171,11 +163,17 @@ async function createFixture(quantity: number, requestSuffix: string) {
 }
 
 async function cleanup() {
-  if (mongoose.connection.readyState !== 1) return;
+  if (mongoose.connection.readyState !== 1) {
+    if (Object.values(createdIds).some((ids) => ids.length > 0)) {
+      throw new Error('Cannot clean up MongoDB fixtures without an active test connection.');
+    }
+    return;
+  }
+  await assertTestDatabaseIdentity();
   const matchIds = await Match.find({ emergencyRequestId: { $in: createdIds.requests } }).distinct('_id');
   await Notification.deleteMany({ referenceId: { $in: matchIds } });
   await Notification.deleteMany({ userId: { $in: createdIds.users } });
-  await AuditLog.deleteMany({ description: { $regex: prefix } });
+  await AuditLog.deleteMany({ userId: { $in: createdIds.users } });
   await Reservation.deleteMany({ emergencyRequestId: { $in: createdIds.requests } });
   await Match.deleteMany({ emergencyRequestId: { $in: createdIds.requests } });
   await Match.deleteMany({ _id: { $in: createdIds.matches } });
@@ -635,5 +633,5 @@ test('MongoDB serializes competing reservations for one remaining unit', async (
 
 test.after(async () => {
   await cleanup();
-  await mongoose.disconnect().catch(() => undefined);
+  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
 });

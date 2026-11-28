@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import fs from 'node:fs';
 import mongoose from 'mongoose';
+import {
+  assertMongoTestConfiguration,
+  assertTestDatabaseIdentity,
+} from './helpers/mongodb-test-setup.ts';
 import { BloodBank } from '../src/models/BloodBank.ts';
 import { Donor, type IDonor, type DonorAvailabilityStatus } from '../src/models/Donor.ts';
 import { EmergencyRequest, type IEmergencyRequest } from '../src/models/EmergencyRequest.ts';
@@ -16,14 +19,6 @@ import { Hospital } from '../src/models/Hospital.ts';
 import { AuditLog } from '../src/models/AuditLog.ts';
 import { RefreshFamily } from '../src/models/RefreshFamily.ts';
 import { createRefreshFamily } from '../src/lib/auth/refresh-family.ts';
-
-for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
-  const separator = line.indexOf('=');
-  if (separator > 0 && !line.startsWith('#')) {
-    const key = line.slice(0, separator);
-    if (!process.env[key]) process.env[key] = line.slice(separator + 1);
-  }
-}
 
 type ApiContext = { params: Promise<Record<string, string | string[]>> };
 type ApiHandler = (request: import('next/server').NextRequest, context: ApiContext) => Promise<Response>;
@@ -77,15 +72,12 @@ const created = {
   refreshFamilyIds: [] as string[],
 };
 
-async function requireDatabase(t: { skip: (reason?: string) => void }) {
-  try {
-    await loadServices();
-    await connectToDatabase();
-  } catch (error) {
-    const message = error instanceof Error ? `${error.name}: ${error.message}` : 'Unknown MongoDB connection error';
-    t.skip(`MongoDB integration unavailable: ${message}`);
-    return false;
-  }
+async function requireDatabase(_t: { skip: (reason?: string) => void }) {
+  void _t;
+  assertMongoTestConfiguration();
+  await loadServices();
+  await connectToDatabase();
+  await assertTestDatabaseIdentity();
   return true;
 }
 
@@ -265,7 +257,13 @@ async function callApi(
 }
 
 async function cleanup() {
-  if (mongoose.connection.readyState !== 1) return;
+  if (mongoose.connection.readyState !== 1) {
+    if (Object.values(created).some((ids) => ids.length > 0)) {
+      throw new Error('Cannot clean up MongoDB fixtures without an active test connection.');
+    }
+    return;
+  }
+  await assertTestDatabaseIdentity();
   await RefreshFamily.deleteMany({ familyId: { $in: created.refreshFamilyIds } });
   await Notification.deleteMany({ $or: [
     { userId: { $in: created.userIds } },
@@ -569,5 +567,5 @@ test('donor availability survives API reloads and reservation release preserves 
 
 after(async () => {
   await cleanup();
-  await mongoose.disconnect().catch(() => undefined);
+  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
 });

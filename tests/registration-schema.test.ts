@@ -242,6 +242,109 @@ test('BLOOD_BANK: invalid type enum is rejected', () => {
   assert.ok(!result.success, 'Expected failure for invalid blood bank type');
 });
 
+test('registerSchema accepts valid role-specific registration payloads for all public roles', () => {
+  const registrations = [
+    {
+      role: 'DONOR',
+      email: 'donor@example.invalid',
+      profile: { ...baseAddress, bloodGroup: 'O+' },
+    },
+    {
+      role: 'HOSPITAL',
+      email: 'hospital@example.invalid',
+      profile: validHospitalProfile,
+    },
+    {
+      role: 'BLOOD_BANK',
+      email: 'blood-bank@example.invalid',
+      profile: validBloodBankProfile,
+    },
+  ] as const;
+
+  for (const registration of registrations) {
+    const result = registerSchema.safeParse({
+      ...registration,
+      password: 'password123',
+      name: 'Test Registration',
+      phone: '9000000000',
+    });
+    assert.ok(
+      result.success,
+      `Expected ${registration.role} registration to pass: ${!result.success && result.error.message}`
+    );
+  }
+});
+
+test('demo registration verifies hospitals and blood banks, leaves donors pending, and rejects admin signup', async () => {
+  const expectedDemoUri =
+    'mongodb://localhost:27019/rakhtsetu_demo?replicaSet=rs0';
+  const environmentNames = [
+    'NODE_ENV',
+    'MONGODB_URI',
+    'MONGODB_TEST_URI',
+    'MONGODB_DEMO_URI',
+    'DEMO_MODE',
+    'SEED_ON_STARTUP',
+    'SEED_SECRET',
+    'JWT_ACCESS_SECRET',
+    'JWT_REFRESH_SECRET',
+    'NEXT_PUBLIC_APP_URL',
+    'NEXT_PUBLIC_APP_NAME',
+    'NEXT_PUBLIC_MAP_TILE_URL',
+    'NEXT_PUBLIC_MAP_ATTRIBUTION',
+  ] as const;
+  const environment = process.env as Record<string, string | undefined>;
+  const previousEnvironment = new Map<string, string | undefined>(
+    environmentNames.map((name) => [name, environment[name]])
+  );
+  for (const name of environmentNames) delete environment[name];
+  Object.assign(environment, {
+    NODE_ENV: 'development',
+    MONGODB_URI: expectedDemoUri,
+    MONGODB_DEMO_URI: expectedDemoUri,
+    DEMO_MODE: 'true',
+    SEED_ON_STARTUP: 'false',
+    SEED_SECRET: 'synthetic-demo-seed-secret-000000000000',
+    JWT_ACCESS_SECRET: 'synthetic-demo-access-secret-000000000000',
+    JWT_REFRESH_SECRET: 'synthetic-demo-refresh-secret-000000000000',
+  });
+
+  try {
+    const { initialVerificationStatus, POST } = await import(
+      '../src/app/api/auth/register/route.ts'
+    );
+    assert.equal(initialVerificationStatus('DONOR'), 'PENDING');
+    assert.equal(initialVerificationStatus('HOSPITAL'), 'VERIFIED');
+    assert.equal(initialVerificationStatus('BLOOD_BANK'), 'VERIFIED');
+
+    const { NextRequest } = await import('next/server');
+    const response = await POST(
+      new NextRequest('http://localhost/api/auth/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          email: 'admin@example.invalid',
+          password: 'password123',
+          name: 'Admin User',
+          phone: '9000000000',
+          role: 'ADMIN',
+        }),
+      })
+    );
+    assert.equal(response.status, 403);
+    const body = await response.json();
+    assert.equal(
+      body.message,
+      'Administrator accounts can only be created through the verification workflow.'
+    );
+  } finally {
+    for (const [name, value] of previousEnvironment) {
+      if (value === undefined) delete environment[name];
+      else environment[name] = value;
+    }
+  }
+});
+
 // ─── registerSchema (top-level) ──────────────────────────────────────────────
 
 test('registerSchema: ADMIN role is accepted by registerSchema (blocked in route handler)', () => {

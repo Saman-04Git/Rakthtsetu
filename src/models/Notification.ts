@@ -48,5 +48,9 @@ NotificationSchema.index(
   { userId: 1, referenceType: 1, referenceId: 1 },
   { unique: true, partialFilterExpression: { type: 'NEW_MATCH', referenceType: 'MATCH' } }
 );
+NotificationSchema.index(
+  { userId: 1, referenceType: 1, referenceId: 1, type: 1 },
+  { unique: true, partialFilterExpression: { referenceType: 'EMERGENCY_ALERT' } }
+);
 
 export const Notification: Model<INotification> = mongoose.models.Notification || mongoose.model<INotification>('Notification', NotificationSchema);

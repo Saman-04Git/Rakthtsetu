@@ -7,6 +7,7 @@ import { Match } from '@/models/Match';
 import { Reservation } from '@/models/Reservation';
 import { createNotification } from '@/lib/services/notification.service';
 import { fulfillRequestReservations } from '@/lib/services/reservation.service';
+import { resolveEmergencyAlerts } from '@/lib/services/emergency-alert.service';
 
 export class DeliveryWorkflowError extends Error {
   constructor(message: string, readonly status: 403 | 404 | 409) {
@@ -103,6 +104,7 @@ export async function confirmBloodReceipt(requestId: string, hospitalUserId: str
       if (!updatedRequest) {
         throw new DeliveryWorkflowError('The request status changed; refresh and try again.', 409);
       }
+      await resolveEmergencyAlerts(request._id.toString(), 'FULFILLED', session);
 
       await fulfillRequestReservations(
         request._id.toString(),

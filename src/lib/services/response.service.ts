@@ -10,6 +10,7 @@ import { runMatchingEngine } from './matching.service';
 import { updateEmergencyStatus } from './emergency.service';
 import { RequestStatus } from '@/lib/engine/compatibility';
 import { releaseMatchReservation } from './reservation.service';
+import { enqueueEmergencyAlertEvent } from './emergency-alert.service';
 
 async function getRequest(id: string) {
   const query = mongoose.Types.ObjectId.isValid(id) ? { _id: id } : { requestId: id };
@@ -98,7 +99,7 @@ export async function advanceResponseWorkflow(
 
 export async function escalateTimedOutRequest(requestId: string, userId: string, force = false, isAdmin = false) {
   await connectToDatabase();
-  const request = await getRequest(requestId);
+  let request = await getRequest(requestId);
   if (!isAdmin && request.createdBy.toString() !== userId) {
     throw new Error('You do not have access to this request');
   }
@@ -113,24 +114,72 @@ export async function escalateTimedOutRequest(requestId: string, userId: string,
   const newRadius = Math.min(Math.max(previousRadius * 2, previousRadius + 5), maxRadius);
   const level = request.escalationLevel + 1;
   const type = newRadius > previousRadius ? 'RADIUS_EXPANSION' : 'COORDINATOR_ALERT';
-  await Escalation.updateMany({ emergencyRequestId: request._id, status: 'ACTIVE' }, { $set: { status: 'SUPERSEDED' } });
-  const escalation = await Escalation.create({
-    emergencyRequestId: request._id, level, type,
-    trigger: 'AUTO_TIMEOUT',
-    triggerDetails: `No response before ${request.responseDeadline?.toISOString() || 'configured deadline'}.`,
-    previousRadiusKm: previousRadius, newRadiusKm: newRadius, status: 'ACTIVE',
-  });
-  request.searchRadiusKm = newRadius;
-  request.escalationLevel = level;
-  request.status = 'ESCALATED';
-  request.responseDeadline = new Date(Date.now() + (request.responseTimeoutMinutes * Math.pow(2, level)) * 60 * 1000);
-  await request.save();
+  let escalation: InstanceType<typeof Escalation> | undefined;
+  if (request.severity === 'CRITICAL') {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        await Escalation.updateMany(
+          { emergencyRequestId: request._id, status: 'ACTIVE' },
+          { $set: { status: 'SUPERSEDED' } },
+          { session }
+        );
+        [escalation] = await Escalation.create(
+          [{
+            emergencyRequestId: request._id, level, type,
+            trigger: 'AUTO_TIMEOUT',
+            triggerDetails: `No response before ${request.responseDeadline?.toISOString() || 'configured deadline'}.`,
+            previousRadiusKm: previousRadius, newRadiusKm: newRadius, status: 'ACTIVE',
+          }],
+          { session }
+        );
+        const current = await EmergencyRequest.findById(request._id).session(session);
+        if (!current) throw new Error('Emergency request not found');
+        current.searchRadiusKm = newRadius;
+        current.escalationLevel = level;
+        current.status = 'ESCALATED';
+        current.responseDeadline = new Date(
+          Date.now() + (current.responseTimeoutMinutes * Math.pow(2, level)) * 60 * 1000
+        );
+        await current.save({ session });
+        request = current;
+        await enqueueEmergencyAlertEvent(
+          request._id.toString(),
+          'EMERGENCY_ESCALATED',
+          level,
+          session
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    await Escalation.updateMany(
+      { emergencyRequestId: request._id, status: 'ACTIVE' },
+      { $set: { status: 'SUPERSEDED' } }
+    );
+    escalation = await Escalation.create({
+      emergencyRequestId: request._id, level, type,
+      trigger: 'AUTO_TIMEOUT',
+      triggerDetails: `No response before ${request.responseDeadline?.toISOString() || 'configured deadline'}.`,
+      previousRadiusKm: previousRadius, newRadiusKm: newRadius, status: 'ACTIVE',
+    });
+    request.searchRadiusKm = newRadius;
+    request.escalationLevel = level;
+    request.status = 'ESCALATED';
+    request.responseDeadline = new Date(
+      Date.now() + (request.responseTimeoutMinutes * Math.pow(2, level)) * 60 * 1000
+    );
+    await request.save();
+  }
+  const escalationRecord = escalation;
+  if (!escalationRecord) throw new Error('Escalation transaction completed without a result.');
   const admins = await User.find({ role: 'ADMIN', isActive: true }).select('_id');
   await Promise.all(admins.map((admin) => createNotification({
     userId: admin._id.toString(), type: 'ESCALATION',
     title: 'Emergency request escalated',
     message: `${request.requestId} timed out; radius expanded to ${newRadius} km.`,
-    severity: 'CRITICAL', referenceType: 'ESCALATION', referenceId: escalation._id.toString(),
+    severity: 'CRITICAL',     referenceType: 'ESCALATION', referenceId: escalationRecord._id.toString(),
   })));
   await createAuditLog({
     userId, userRole: 'SYSTEM', userName: 'Escalation Engine', action: 'ESCALATE_REQUEST',
@@ -141,5 +190,12 @@ export async function escalateTimedOutRequest(requestId: string, userId: string,
   const matches = newRadius > previousRadius
     ? await runMatchingEngine(request._id.toString(), userId, isAdmin)
     : [];
-  return { escalation, request: await EmergencyRequest.findById(request._id), matches };
+  if (newRadius > previousRadius) {
+    await enqueueEmergencyAlertEvent(
+      request._id.toString(),
+      'EMERGENCY_ESCALATED',
+      level
+    );
+  }
+  return { escalation: escalationRecord, request: await EmergencyRequest.findById(request._id), matches };
 }

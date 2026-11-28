@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { spawn, type ChildProcess } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import mongoose from 'mongoose';
+import {
+  assertMongoTestConfiguration,
+  assertTestDatabaseIdentity,
+} from './helpers/mongodb-test-setup.ts';
 import { hashPassword } from '../src/lib/auth/password.ts';
 import { User } from '../src/models/User.ts';
 import { Hospital } from '../src/models/Hospital.ts';
@@ -14,21 +17,14 @@ import { Inventory } from '../src/models/Inventory.ts';
 import { Match } from '../src/models/Match.ts';
 import { Reservation } from '../src/models/Reservation.ts';
 
-for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
-  const separator = line.indexOf('=');
-  if (separator > 0 && !line.startsWith('#') && !process.env[line.slice(0, separator)]) {
-    process.env[line.slice(0, separator)] = line.slice(separator + 1);
-  }
-}
-
 const prefix = `phase91-http-${Date.now()}`;
 const password = 'SecurityE2E-password-123!';
 const port = 3210 + Math.floor(Math.random() * 300);
 const baseUrl = `http://127.0.0.1:${port}`;
 let server: ChildProcess | undefined;
-let databaseReady = false;
 
 const users: Record<string, { id: mongoose.Types.ObjectId; email: string; cookie: string }> = {};
+const fixtureUserIds: mongoose.Types.ObjectId[] = [];
 const profiles: mongoose.Types.ObjectId[] = [];
 const emergencies: mongoose.Types.ObjectId[] = [];
 const inventories: mongoose.Types.ObjectId[] = [];
@@ -67,6 +63,7 @@ async function createUser(role: 'DONOR' | 'HOSPITAL' | 'BLOOD_BANK' | 'ADMIN', s
     role,
     verificationStatus: 'VERIFIED',
   });
+  fixtureUserIds.push(user._id);
   users[suffix] = { id: user._id, email: user.email, cookie: '' };
   return user;
 }
@@ -197,9 +194,10 @@ async function waitForServer() {
 }
 
 before(async () => {
+  assertMongoTestConfiguration();
   const { connectToDatabase } = await import('../src/lib/db/mongodb.ts');
   await connectToDatabase();
-  databaseReady = true;
+  await assertTestDatabaseIdentity();
 
   const admin = await createUser('ADMIN', 'admin');
   const donor = await createUser('DONOR', 'donor');
@@ -247,16 +245,54 @@ before(async () => {
 
 after(async () => {
   if (server?.pid) server.kill();
-  if (!databaseReady) return;
-  await Reservation.deleteMany({ emergencyRequestId: { $in: emergencies } });
-  await Match.deleteMany({ _id: { $in: matches } });
-  await EmergencyRequest.deleteMany({ _id: { $in: emergencies } });
-  await Inventory.deleteMany({ _id: { $in: inventories } });
-  await BloodBank.deleteMany({ _id: { $in: profiles } });
-  await Hospital.deleteMany({ _id: { $in: profiles } });
-  await Donor.deleteMany({ _id: { $in: profiles } });
-  await User.deleteMany({ email: new RegExp(`^${prefix}-`) });
-  await mongoose.disconnect();
+  const hasFixtures =
+    fixtureUserIds.length > 0 ||
+    profiles.length > 0 ||
+    emergencies.length > 0 ||
+    inventories.length > 0 ||
+    matches.length > 0;
+  let cleanupFailed = false;
+  let cleanupError: unknown;
+  try {
+    if (mongoose.connection.readyState !== 1) {
+      if (hasFixtures) {
+        throw new Error('Cannot clean up security E2E fixtures without an active test connection.');
+      }
+    } else {
+      await assertTestDatabaseIdentity();
+      if (hasFixtures) {
+        await Reservation.deleteMany({ emergencyRequestId: { $in: emergencies } });
+        await Match.deleteMany({ _id: { $in: matches } });
+        await EmergencyRequest.deleteMany({ _id: { $in: emergencies } });
+        await Inventory.deleteMany({ _id: { $in: inventories } });
+        await BloodBank.deleteMany({ _id: { $in: profiles } });
+        await Hospital.deleteMany({ _id: { $in: profiles } });
+        await Donor.deleteMany({ _id: { $in: profiles } });
+        await User.deleteMany({ _id: { $in: fixtureUserIds } });
+      }
+    }
+  } catch (error) {
+    cleanupFailed = true;
+    cleanupError = error;
+  }
+
+  let disconnectFailed = false;
+  let disconnectError: unknown;
+  try {
+    if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
+  } catch (error) {
+    disconnectFailed = true;
+    disconnectError = error;
+  }
+
+  if (cleanupFailed && disconnectFailed) {
+    throw new AggregateError(
+      [cleanupError, disconnectError],
+      'Security E2E fixture cleanup and database disconnect both failed.'
+    );
+  }
+  if (cleanupFailed) throw cleanupError;
+  if (disconnectFailed) throw disconnectError;
 });
 
 test('1. unauthenticated access is rejected', async () => {

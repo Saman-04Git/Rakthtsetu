@@ -1,0 +1,31 @@
+services:
+  mongo-test:
+    image: mongo:8.0.17
+    profiles:
+      - test
+    command:
+      - mongod
+      - --replSet
+      - rs0
+      - --bind_ip_all
+      - --ipv6
+      - --port
+      - "27018"
+    ports:
+      - "127.0.0.1:27018:27018"
+      - "[::1]:27018:27018"
+    tmpfs:
+      - /data/db
+    restart: "no"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --host localhost --port 27018 --eval
+          'try { const status = rs.status(); if (status.myState === 1) quit(0); }
+          catch (error) { const result = rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27018"}]}); if (result.ok !== 1) throw error; }
+          quit(1);'
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s

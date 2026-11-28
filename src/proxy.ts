@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyAccessToken } from '@/lib/auth/jwt';
+import { verifyAccessToken } from '@/lib/auth/access-token-verification';
 import { COOKIE_NAMES } from '@/lib/auth/cookies';
 import { findProtectedRoute } from '@/lib/auth/route-access';
 

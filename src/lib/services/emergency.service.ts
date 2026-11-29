@@ -7,17 +7,28 @@ import { isValidTransition, ACTIVE_STATUSES, RequestStatus, SeverityLevel, SEVER
 import { DashboardStats } from '@/types';
 import mongoose from 'mongoose';
 import { fulfillRequestReservations, releaseRequestReservations } from '@/lib/services/reservation.service';
+import {
+  enqueueEmergencyAlertEvent,
+  resolveEmergencyAlerts,
+} from '@/lib/services/emergency-alert.service';
+import { requireGeoLocation } from '@/lib/utils/location';
 
 export async function createEmergencyRequest(data: any, hospitalId: string, userId: string, submissionKey: string) {
   await connectToDatabase();
 
   const existingRequest = await EmergencyRequest.findOne({ createdBy: userId, submissionKey });
-  if (existingRequest) return { request: existingRequest, created: false };
+  if (existingRequest) {
+    if (existingRequest.severity === 'CRITICAL') {
+      await enqueueEmergencyAlertEvent(existingRequest._id.toString(), 'EMERGENCY_CREATED', 0);
+    }
+    return { request: existingRequest, created: false };
+  }
 
   const hospital = await Hospital.findById(hospitalId);
   if (!hospital) {
     throw new Error('Hospital not found');
   }
+  const location = requireGeoLocation(hospital.location);
 
   const requestId = generateRequestId();
 
@@ -27,7 +38,7 @@ export async function createEmergencyRequest(data: any, hospitalId: string, user
     submissionKey,
     hospitalId: hospital._id,
     createdBy: userId,
-    location: hospital.location,
+    location,
     address: hospital.address,
     city: hospital.city,
     status: 'CREATED',
@@ -40,15 +51,52 @@ export async function createEmergencyRequest(data: any, hospitalId: string, user
     escalationLevel: 0,
   };
 
-  let emergencyRequest;
-  try {
-    emergencyRequest = await EmergencyRequest.create(requestData);
-  } catch (error: any) {
-    if (error?.code !== 11000) throw error;
-    const duplicateRequest = await EmergencyRequest.findOne({ createdBy: userId, submissionKey });
-    if (!duplicateRequest) throw error;
-    return { request: duplicateRequest, created: false };
+  let emergencyRequest: InstanceType<typeof EmergencyRequest> | undefined;
+  let created = false;
+  if (requestData.severity === 'CRITICAL') {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const duplicate = await EmergencyRequest.findOne({
+          createdBy: userId,
+          submissionKey,
+        }).session(session);
+        if (duplicate) {
+          emergencyRequest = duplicate;
+          return;
+        }
+
+        [emergencyRequest] = await EmergencyRequest.create([requestData], { session });
+        created = true;
+        await enqueueEmergencyAlertEvent(
+          emergencyRequest._id.toString(),
+          'EMERGENCY_CREATED',
+          0,
+          session
+        );
+      });
+    } catch (error: any) {
+      if (error?.code !== 11000) throw error;
+      const duplicateRequest = await EmergencyRequest.findOne({ createdBy: userId, submissionKey });
+      if (!duplicateRequest) throw error;
+      await enqueueEmergencyAlertEvent(duplicateRequest._id.toString(), 'EMERGENCY_CREATED', 0);
+      return { request: duplicateRequest, created: false };
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    try {
+      emergencyRequest = await EmergencyRequest.create(requestData);
+      created = true;
+    } catch (error: any) {
+      if (error?.code !== 11000) throw error;
+      const duplicateRequest = await EmergencyRequest.findOne({ createdBy: userId, submissionKey });
+      if (!duplicateRequest) throw error;
+      return { request: duplicateRequest, created: false };
+    }
   }
+  if (!emergencyRequest) throw new Error('Emergency request transaction completed without a result.');
+  if (!created) return { request: emergencyRequest, created: false };
 
   await Hospital.findByIdAndUpdate(hospitalId, {
     $inc: { emergencyRequestCount: 1 }
@@ -170,7 +218,7 @@ export async function assertEmergencyOwner(id: string, userId: string) {
 export async function updateEmergencyStatus(id: string, newStatus: RequestStatus, userId: string, reason?: string) {
   await connectToDatabase();
 
-  const request = await EmergencyRequest.findById(id);
+  let request = await EmergencyRequest.findById(id);
   if (!request) {
     throw new Error('Emergency request not found');
   }
@@ -179,24 +227,47 @@ export async function updateEmergencyStatus(id: string, newStatus: RequestStatus
     throw new Error(`Invalid status transition from ${request.status} to ${newStatus}`);
   }
 
-  const previousState = request.toObject();
-  request.status = newStatus;
+  let previousState: object | undefined;
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const current = await EmergencyRequest.findById(id).session(session);
+      if (!current) throw new Error('Emergency request not found');
+      if (!isValidTransition(current.status as RequestStatus, newStatus)) {
+        throw new Error(`Invalid status transition from ${current.status} to ${newStatus}`);
+      }
+      previousState = current.toObject();
+      current.status = newStatus;
 
-  if (newStatus === 'FULFILLED') {
-    request.fulfilledAt = new Date();
-  } else if (newStatus === 'CANCELLED') {
-    request.cancelledAt = new Date();
-    if (reason) request.cancellationReason = reason;
-  } else if (newStatus === 'MATCHING' && !request.matchingStartedAt) {
-    request.matchingStartedAt = new Date();
-  }
+      if (newStatus === 'FULFILLED') {
+        current.fulfilledAt = new Date();
+        current.quantityFulfilled = current.quantity;
+      } else if (newStatus === 'CANCELLED') {
+        current.cancelledAt = new Date();
+        if (reason) current.cancellationReason = reason;
+      } else if (newStatus === 'MATCHING' && !current.matchingStartedAt) {
+        current.matchingStartedAt = new Date();
+      }
 
-  await request.save();
-
-  if (newStatus === 'CANCELLED' || newStatus === 'EXPIRED') {
-    await releaseRequestReservations(request._id.toString(), reason || newStatus, { userId, userName: userId });
-  } else if (newStatus === 'FULFILLED') {
-    await fulfillRequestReservations(request._id.toString(), { userId, userName: userId });
+      await current.save({ session });
+      if (['CANCELLED', 'EXPIRED', 'FULFILLED'].includes(newStatus)) {
+        await resolveEmergencyAlerts(current._id.toString(), newStatus, session);
+      }
+      if (newStatus === 'CANCELLED' || newStatus === 'EXPIRED') {
+        await releaseRequestReservations(
+          current._id.toString(),
+          reason || newStatus,
+          { userId, userName: userId },
+          undefined,
+          session
+        );
+      } else if (newStatus === 'FULFILLED') {
+        await fulfillRequestReservations(current._id.toString(), { userId, userName: userId }, session);
+      }
+      request = current;
+    });
+  } finally {
+    await session.endSession();
   }
 
   await createAuditLog({

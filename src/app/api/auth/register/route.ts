@@ -17,6 +17,11 @@ import { createAuditLog } from '@/lib/services/audit.service';
 import { env } from '@/lib/config/env';
 import { signAccessToken, signRefreshToken } from '@/lib/auth/jwt';
 import { setAuthCookies } from '@/lib/auth/cookies';
+import {
+  createRefreshFamily,
+  revokeRefreshFamily,
+} from '@/lib/auth/refresh-family';
+import { canMaintainSession } from '@/lib/auth/account-status';
 
 /**
  * Determine the initial verification status for a new account.
@@ -182,17 +187,37 @@ export async function POST(req: NextRequest) {
 
     // Sign auth cookies so the client is immediately logged in after registration
     // (allows AuthContext.refreshUser() to succeed)
+    const refreshFamily = await createRefreshFamily(user._id, user.__v);
+    const currentUser = await User.findById(user._id).select(
+      '_id email name role isActive verificationStatus __v'
+    );
+    if (
+      !currentUser ||
+      !canMaintainSession(currentUser.isActive, currentUser.verificationStatus) ||
+      currentUser.__v !== refreshFamily.accountVersion
+    ) {
+      await revokeRefreshFamily(refreshFamily.sessionId, user._id.toString());
+      return NextResponse.json(
+        { success: false, message: 'Account status changed during registration. Please sign in later.' },
+        { status: 403 }
+      );
+    }
+
     const accessToken = await signAccessToken({
-      userId: user._id.toString(),
-      email: user.email,
-      role: user.role,
-      name: user.name,
-      verificationStatus: user.verificationStatus,
+      userId: currentUser._id.toString(),
+      sessionId: refreshFamily.sessionId,
+      email: currentUser.email,
+      role: currentUser.role,
+      name: currentUser.name,
+      verificationStatus: currentUser.verificationStatus,
     });
     const refreshToken = await signRefreshToken({
-      userId: user._id.toString(),
+      userId: currentUser._id.toString(),
+      sessionId: refreshFamily.sessionId,
+      jti: refreshFamily.jti,
+      expiresAt: refreshFamily.expiresAt,
     });
-    await setAuthCookies(accessToken, refreshToken);
+    await setAuthCookies(accessToken, refreshToken, refreshFamily.expiresAt);
 
     return NextResponse.json(
       {

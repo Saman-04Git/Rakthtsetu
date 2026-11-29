@@ -8,6 +8,8 @@ import { runMatchingEngine } from '@/lib/services/matching.service';
 import { EmergencyRequest } from '@/models/EmergencyRequest';
 import { Match } from '@/models/Match';
 import { BloodBank } from '@/models/BloodBank';
+import { enqueueEmergencyAlertEvent } from '@/lib/services/emergency-alert.service';
+import { InvalidGeoLocationError } from '@/lib/utils/location';
 
 export const GET = withAuth(async (req, context) => {
   try {
@@ -109,8 +111,19 @@ export const POST = withAuth(async (req, context) => {
       request = (await EmergencyRequest.findById(request._id)) ?? request;
     }
 
+    if (request.severity === 'CRITICAL') {
+      await enqueueEmergencyAlertEvent(
+        request._id.toString(),
+        'EMERGENCY_CREATED',
+        0
+      );
+    }
+
     return NextResponse.json({ success: true, data: request }, { status: creation.created ? 201 : 200 });
   } catch (error: any) {
+    if (error instanceof InvalidGeoLocationError) {
+      return NextResponse.json({ success: false, message: error.message }, { status: 422 });
+    }
     if (error.name === 'ZodError') {
       return NextResponse.json({ success: false, errors: error.errors }, { status: 400 });
     }

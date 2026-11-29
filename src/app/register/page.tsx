@@ -74,11 +74,23 @@ export default function RegisterPage() {
         setGeoStatus('detected');
       } else {
         const cityCoords = getCityCoordinates(formData.city, formData.state);
+        if (!cityCoords) {
+          setError('Location could not be determined. Allow browser location or enter a supported city or state.');
+          setGeoStatus('idle');
+          setLoading(false);
+          return;
+        }
         coords = cityCoords;
         setGeoStatus('fallback');
       }
     } catch {
       const cityCoords = getCityCoordinates(formData.city, formData.state);
+      if (!cityCoords) {
+        setError('Location could not be determined. Allow browser location or enter a supported city or state.');
+        setGeoStatus('idle');
+        setLoading(false);
+        return;
+      }
       coords = cityCoords;
       setGeoStatus('fallback');
     }

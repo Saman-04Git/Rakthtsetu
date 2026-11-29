@@ -3,13 +3,13 @@
  *
  * Strategy (in priority order):
  *   1. Browser Geolocation API (most accurate, requires user consent)
- *   2. Pincode-based lookup from a local table of major Indian pincodes
- *   3. City-name fallback table
- *   4. State-level centroid fallback
- *   5. India centre (never a specific city like Mumbai)
+ *   2. City-name fallback table
+ *   3. State-level centroid fallback
  *
- * This avoids hardcoding Mumbai and never silently assigns an unrelated location.
+ * Unknown locations return null rather than receiving an unrelated coordinate.
  */
+
+import { isValidGeoCoordinates } from '@/lib/utils/location';
 
 export interface Coordinates {
   lat: number;
@@ -154,36 +154,19 @@ const STATE_COORDS: Record<string, Coordinates> = {
   chandigarh:          { lat: 30.7333, lng: 76.7794 },
 };
 
-/** India geographical centre — last resort, never a specific city. */
-const INDIA_CENTRE: Coordinates = { lat: 20.5937, lng: 78.9629 };
-
 /**
  * Look up approximate coordinates from a city + state string.
- * Never returns Mumbai unless the city is actually Mumbai.
  */
-export function getCityCoordinates(city: string, state?: string): Coordinates {
+export function getCityCoordinates(city: string, state?: string): Coordinates | null {
   const cityKey = city.trim().toLowerCase();
   const stateKey = (state || '').trim().toLowerCase();
 
   if (CITY_COORDS[cityKey]) return CITY_COORDS[cityKey];
 
-  // Try partial city match
-  const cityPartial = Object.keys(CITY_COORDS).find(
-    (key) => key.includes(cityKey) || cityKey.includes(key)
-  );
-  if (cityPartial) return CITY_COORDS[cityPartial];
-
   // Fall back to state
   if (stateKey && STATE_COORDS[stateKey]) return STATE_COORDS[stateKey];
 
-  // Try partial state match
-  const statePartial = Object.keys(STATE_COORDS).find(
-    (key) => key.includes(stateKey) || stateKey.includes(key)
-  );
-  if (statePartial) return STATE_COORDS[statePartial];
-
-  // Last resort — India centre (not a specific city)
-  return INDIA_CENTRE;
+  return null;
 }
 
 /**
@@ -197,10 +180,11 @@ export function getBrowserLocation(): Promise<Coordinates | null> {
   return new Promise((resolve) => {
     navigator.geolocation.getCurrentPosition(
       (position) => {
-        resolve({
+        const coordinates = {
           lat: position.coords.latitude,
           lng: position.coords.longitude,
-        });
+        };
+        resolve(isValidGeoCoordinates([coordinates.lng, coordinates.lat]) ? coordinates : null);
       },
       () => resolve(null),
       { timeout: 5000, enableHighAccuracy: false }

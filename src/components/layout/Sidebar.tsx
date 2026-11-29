@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
 import { usePathname } from 'next/navigation';
@@ -181,6 +181,15 @@ const roleLabels: Record<string, string> = {
 export default function Sidebar() {
   const pathname = usePathname();
   const { user, logout } = useAuth();
+  const [logoutError, setLogoutError] = useState('');
+
+  const handleLogout = async () => {
+    setLogoutError('');
+    const result = await logout();
+    if (!result.success) {
+      setLogoutError(result.message || 'Unable to securely sign out. Please retry.');
+    }
+  };
 
   const filteredItems = navItems.filter(
     (item) => !item.roles || (user && item.roles.includes(user.role))
@@ -266,13 +275,18 @@ export default function Sidebar() {
               </p>
             </div>
             <button
-              onClick={() => logout()}
+              onClick={() => { void handleLogout(); }}
               className="focus-control rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               title="Sign out"
             >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
+        )}
+        {logoutError && (
+          <p role="alert" className="mt-2 text-xs text-destructive">
+            {logoutError}
+          </p>
         )}
       </div>
     </aside>

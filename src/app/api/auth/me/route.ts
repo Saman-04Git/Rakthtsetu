@@ -4,6 +4,12 @@ import { User } from '@/models/User';
 import { verifyAccessToken } from '@/lib/auth/jwt';
 import { COOKIE_NAMES } from '@/lib/auth/cookies';
 import { cookies } from 'next/headers';
+import { canMaintainSession } from '@/lib/auth/account-status';
+import {
+  isRefreshFamilyActive,
+  revokeRefreshFamily,
+  revokeUserRefreshFamilies,
+} from '@/lib/auth/refresh-family';
 
 export async function GET() {
   try {
@@ -30,8 +36,28 @@ export async function GET() {
     const user = await User.findById(decoded.userId);
     if (!user) {
       return NextResponse.json(
-        { success: false, message: 'User not found' },
+        { success: false, message: 'Account not found or has been deactivated, suspended, or rejected.' },
         { status: 404 }
+      );
+    }
+
+    if (!canMaintainSession(user.isActive, user.verificationStatus)) {
+      await revokeUserRefreshFamilies(user._id);
+      return NextResponse.json(
+        { success: false, message: 'Account not found or has been deactivated, suspended, or rejected.' },
+        { status: 403 }
+      );
+    }
+
+    if (!await isRefreshFamilyActive(
+      decoded.sessionId,
+      user._id.toString(),
+      user.__v
+    )) {
+      await revokeRefreshFamily(decoded.sessionId, user._id.toString());
+      return NextResponse.json(
+        { success: false, message: 'Session is invalid or has been revoked.' },
+        { status: 401 }
       );
     }
 

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import fs from 'node:fs';
 import mongoose from 'mongoose';
+import {
+  assertMongoTestConfiguration,
+  assertTestDatabaseIdentity,
+} from './helpers/mongodb-test-setup.ts';
 import { BloodBank } from '../src/models/BloodBank.ts';
 import { Donor, type IDonor, type DonorAvailabilityStatus } from '../src/models/Donor.ts';
 import { EmergencyRequest, type IEmergencyRequest } from '../src/models/EmergencyRequest.ts';
@@ -14,14 +17,8 @@ import { User, type IUserDocument } from '../src/models/User.ts';
 import { Verification } from '../src/models/Verification.ts';
 import { Hospital } from '../src/models/Hospital.ts';
 import { AuditLog } from '../src/models/AuditLog.ts';
-
-for (const line of fs.readFileSync('.env.local', 'utf8').split(/\r?\n/)) {
-  const separator = line.indexOf('=');
-  if (separator > 0 && !line.startsWith('#')) {
-    const key = line.slice(0, separator);
-    if (!process.env[key]) process.env[key] = line.slice(separator + 1);
-  }
-}
+import { RefreshFamily } from '../src/models/RefreshFamily.ts';
+import { createRefreshFamily } from '../src/lib/auth/refresh-family.ts';
 
 type ApiContext = { params: Promise<Record<string, string | string[]>> };
 type ApiHandler = (request: import('next/server').NextRequest, context: ApiContext) => Promise<Response>;
@@ -72,17 +69,15 @@ const created = {
   matchIds: [] as mongoose.Types.ObjectId[],
   inventoryIds: [] as mongoose.Types.ObjectId[],
   verificationIds: [] as mongoose.Types.ObjectId[],
+  refreshFamilyIds: [] as string[],
 };
 
-async function requireDatabase(t: { skip: (reason?: string) => void }) {
-  try {
-    await loadServices();
-    await connectToDatabase();
-  } catch (error) {
-    const message = error instanceof Error ? `${error.name}: ${error.message}` : 'Unknown MongoDB connection error';
-    t.skip(`MongoDB integration unavailable: ${message}`);
-    return false;
-  }
+async function requireDatabase(_t: { skip: (reason?: string) => void }) {
+  void _t;
+  assertMongoTestConfiguration();
+  await loadServices();
+  await connectToDatabase();
+  await assertTestDatabaseIdentity();
   return true;
 }
 
@@ -229,8 +224,11 @@ async function makeMatch(
 }
 
 async function makeToken(user: InstanceType<typeof User>) {
+  const family = await createRefreshFamily(user._id, user.__v);
+  created.refreshFamilyIds.push(family.sessionId);
   return signAccessToken({
     userId: user._id.toString(),
+    sessionId: family.sessionId,
     email: user.email,
     role: user.role,
     name: user.name,
@@ -259,7 +257,14 @@ async function callApi(
 }
 
 async function cleanup() {
-  if (mongoose.connection.readyState !== 1) return;
+  if (mongoose.connection.readyState !== 1) {
+    if (Object.values(created).some((ids) => ids.length > 0)) {
+      throw new Error('Cannot clean up MongoDB fixtures without an active test connection.');
+    }
+    return;
+  }
+  await assertTestDatabaseIdentity();
+  await RefreshFamily.deleteMany({ familyId: { $in: created.refreshFamilyIds } });
   await Notification.deleteMany({ $or: [
     { userId: { $in: created.userIds } },
     { referenceId: { $in: created.matchIds } },
@@ -350,7 +355,8 @@ test('donor verification starts pending and the admin workflow persists and expo
     );
     assert.equal(unauthorized.status, 403);
 
-    for (const status of ['VERIFIED', 'REJECTED'] as const) {
+    let donorSessionRevoked = false;
+    for (const status of ['VERIFIED', 'REJECTED', 'VERIFIED'] as const) {
       const result = await callApi(
         patchVerification,
         '/api/admin/verification',
@@ -365,7 +371,19 @@ test('donor verification starts pending and the admin workflow persists and expo
       ]);
       assert.equal(savedUser?.verificationStatus, status);
       assert.equal(savedVerification?.status, status);
+      if (status === 'REJECTED') donorSessionRevoked = true;
+      assert.equal(
+        await RefreshFamily.countDocuments({ userId: donorUser._id, revokedAt: null }),
+        donorSessionRevoked ? 0 : 1
+      );
     }
+
+    const revokedSession = await callApi(
+      getDonorDashboard,
+      '/api/donor/dashboard',
+      donorToken
+    );
+    assert.equal(revokedSession.status, 401);
   } finally {
     await cleanup();
   }
@@ -527,8 +545,13 @@ test('donor availability survives API reloads and reservation release preserves 
       { availabilityStatus: 'AVAILABLE' }
     );
     const request = await makeRequest(hospital, hospitalUser._id, 'availability-reservation');
+    request.quantity = 1;
+    await request.save();
     const match = await makeMatch(request, donorUser._id, donor._id, 'availability-reservation', 'DONOR', 'ACCEPTED');
+    match.availableQuantity = 1;
+    await match.save();
     const reservation = await reserveAcceptedMatch(match._id.toString(), { userId: donorUser._id.toString(), userName: donorUser.name });
+    assert.equal(reservation.units, 1);
     assert.equal((await Donor.findById(donor._id))?.availabilityStatus, 'TEMPORARILY_UNAVAILABLE');
 
     const userChoice = await callApi(
@@ -549,5 +572,5 @@ test('donor availability survives API reloads and reservation release preserves 
 
 after(async () => {
   await cleanup();
-  await mongoose.disconnect().catch(() => undefined);
+  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
 });

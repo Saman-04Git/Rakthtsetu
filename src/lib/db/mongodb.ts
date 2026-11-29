@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { env } from '@/lib/config/env';
+import { getMongoUriForEnvironment } from '@/lib/config/mongodb-test-uri';
 
 interface MongooseCache {
   conn: typeof mongoose | null;
@@ -21,6 +22,17 @@ if (!global.mongooseCache) {
 }
 
 export async function connectToDatabase(): Promise<typeof mongoose> {
+  const uri = getMongoUriForEnvironment({
+    nodeEnv: env.NODE_ENV,
+    mongodbUri: env.MONGODB_URI,
+    mongodbTestUri: env.MONGODB_TEST_URI,
+    mongodbDemoUri: env.MONGODB_DEMO_URI,
+    demoMode: env.DEMO_MODE,
+  });
+  if (!uri) {
+    throw new Error('MONGODB_TEST_URI is required before connecting in test mode.');
+  }
+
   if (cached.conn) {
     return cached.conn;
   }
@@ -34,7 +46,7 @@ export async function connectToDatabase(): Promise<typeof mongoose> {
     };
 
     cached.promise = mongoose
-      .connect(env.MONGODB_URI, opts)
+      .connect(uri, opts)
       .then((mongooseInstance) => {
         console.log('[MongoDB] Connected successfully');
         return mongooseInstance;

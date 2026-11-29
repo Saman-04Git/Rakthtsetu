@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/contexts/AuthContext';
@@ -9,7 +9,6 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { 
   CheckCircle, 
-  XCircle, 
   Clock, 
   MapPin, 
   Droplets, 
@@ -25,6 +24,12 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { IEmergencyRequest, IMatch } from '@/types';
 import { formatTime, formatDate, elapsedTime } from '@/lib/utils/date';
 import { SEVERITY_CONFIG, COMPONENT_LABELS } from '@/lib/engine/compatibility';
+import {
+  EMERGENCY_POLL_INTERVAL_MS,
+  EmergencyPollingGuard,
+  isAbortError,
+} from '@/lib/utils/emergency-polling';
+import { formatDistanceKm, getValidGeoLocation } from '@/lib/utils/location';
 
 export default function EmergencyDetailPage() {
   const params = useParams();
@@ -36,61 +41,88 @@ export default function EmergencyDetailPage() {
   const [matches, setMatches] = useState<IMatch[]>([]);
   const [timeline, setTimeline] = useState<Array<{ _id: string; action: string; description: string; createdAt: string }>>([]);
   const [loading, setLoading] = useState(true);
+  const [selectionPending, setSelectionPending] = useState(false);
+  const [receiptPending, setReceiptPending] = useState(false);
+  const [workflowError, setWorkflowError] = useState<string | null>(null);
+  const [pollingGuard] = useState(() => new EmergencyPollingGuard(id));
 
-  const fetchEmergency = async () => {
+  const fetchEmergency = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`/api/emergencies/${id}`);
+      const res = await fetch(`/api/emergencies/${id}`, { signal });
       if (res.ok) {
         const data = await res.json();
-        if (data.success) {
+        if (data.success && pollingGuard.isResponseCurrent(id)) {
           setEmergency(data.data);
         }
       }
     } catch (error) {
+      if (isAbortError(error)) return;
       console.error('Failed to fetch emergency:', error);
     }
-  };
+  }, [id, pollingGuard]);
 
-  const fetchMatches = async () => {
+  const fetchMatches = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`/api/emergencies/${id}/matches`);
+      const res = await fetch(`/api/emergencies/${id}/matches`, { signal });
       if (res.ok) {
         const data = await res.json();
-        if (data.success) {
+        if (data.success && pollingGuard.isResponseCurrent(id)) {
           setMatches(data.data);
         }
       }
     } catch (error) {
+      if (isAbortError(error)) return;
       console.error('Failed to fetch matches:', error);
     }
-  };
+  }, [id, pollingGuard]);
 
-  const fetchTimeline = async () => {
-    const res = await fetch(`/api/emergencies/${id}/timeline`);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success) setTimeline(data.data);
+  const fetchTimeline = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await fetch(`/api/emergencies/${id}/timeline`, { signal });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && pollingGuard.isResponseCurrent(id)) setTimeline(data.data);
+      }
+    } catch (error) {
+      if (isAbortError(error)) return;
+      console.error('Failed to fetch timeline:', error);
     }
-  };
+  }, [id, pollingGuard]);
 
   useEffect(() => {
-    const loadAll = async () => {
+    pollingGuard.setActiveEmergencyId(id);
+    setLoading(true);
+    setEmergency(null);
+    setMatches([]);
+    setTimeline([]);
+
+    const pollEmergency = async () => {
+      const controller = pollingGuard.beginPoll(id);
+      if (!controller) return;
+
       try {
-        await Promise.all([fetchEmergency(), fetchMatches(), fetchTimeline()]);
+        await Promise.all([
+          fetchEmergency(controller.signal),
+          fetchMatches(controller.signal),
+          fetchTimeline(controller.signal),
+        ]);
       } finally {
-        setLoading(false);
+        pollingGuard.finishPoll(controller);
       }
     };
-    void loadAll();
+    void pollEmergency().finally(() => {
+      if (pollingGuard.isResponseCurrent(id)) setLoading(false);
+    });
 
     const interval = setInterval(() => {
-      void fetchEmergency();
-      void fetchMatches();
-      void fetchTimeline();
-    }, 5000);
+      void pollEmergency();
+    }, EMERGENCY_POLL_INTERVAL_MS);
 
-    return () => clearInterval(interval);
-  }, [id]);
+    return () => {
+      clearInterval(interval);
+      pollingGuard.setActiveEmergencyId(null);
+    };
+  }, [id, pollingGuard, fetchEmergency, fetchMatches, fetchTimeline]);
 
   const handleRunMatching = () => {
     router.push(`/emergencies/${id}/matching`);
@@ -125,11 +157,55 @@ export default function EmergencyDetailPage() {
     }
   };
 
+  const handleSelectResource = async (matchId: string) => {
+    setSelectionPending(true);
+    setWorkflowError(null);
+    try {
+      const res = await fetch(`/api/emergencies/${id}/select`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ matchId }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Unable to select this resource.');
+      await Promise.all([fetchEmergency(), fetchMatches(), fetchTimeline()]);
+    } catch (error) {
+      setWorkflowError(error instanceof Error ? error.message : 'Unable to select this resource.');
+    } finally {
+      setSelectionPending(false);
+    }
+  };
+
+  const handleConfirmReceipt = async () => {
+    setReceiptPending(true);
+    setWorkflowError(null);
+    try {
+      const res = await fetch(`/api/emergencies/${id}/receipt`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Unable to confirm blood receipt.');
+      await Promise.all([fetchEmergency(), fetchMatches(), fetchTimeline()]);
+    } catch (error) {
+      setWorkflowError(error instanceof Error ? error.message : 'Unable to confirm blood receipt.');
+    } finally {
+      setReceiptPending(false);
+    }
+  };
+
   if (loading || !emergency) {
     return <div className="flex items-center justify-center h-full min-h-[50vh]"><Activity className="animate-spin w-8 h-8" /></div>;
   }
 
   const severityConfig = SEVERITY_CONFIG[emergency.severity];
+  const emergencyLocation = getValidGeoLocation(emergency.location);
+  const selectedMatch = matches.find((match) => match._id === emergency.selectedMatchId);
+  const canSelectResource =
+    (user?.role === 'HOSPITAL' || user?.role === 'ADMIN') &&
+    !emergency.selectedMatchId &&
+    ['RESPONSES_RECEIVED', 'RESOURCE_SELECTED', 'ESCALATED'].includes(emergency.status);
+  const canConfirmReceipt =
+    user?.role === 'HOSPITAL' &&
+    !!selectedMatch &&
+    ['RESERVED', 'PROCESSING', 'IN_TRANSIT'].includes(emergency.status);
   
   const canRunMatching = (user?.role === 'HOSPITAL' || user?.role === 'ADMIN') && 
     (emergency.status === 'CREATED' || emergency.status === 'MATCHING' || emergency.status === 'RESOURCES_NOTIFIED' || emergency.status === 'ESCALATED');
@@ -175,6 +251,11 @@ export default function EmergencyDetailPage() {
         <div className="flex items-start gap-2 rounded-md border border-amber-300/50 bg-amber-50 p-3 text-sm text-amber-900">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <span>{emergency.matchingMessage}</span>
+        </div>
+      )}
+      {workflowError && (
+        <div role="alert" className="rounded-md border border-red-300/50 bg-red-50 p-3 text-sm text-red-900">
+          {workflowError}
         </div>
       )}
 
@@ -225,10 +306,12 @@ export default function EmergencyDetailPage() {
                   <p className="text-sm text-muted-foreground flex items-center gap-1.5 mb-1"><Building2 className="w-4 h-4"/> Facility & Contact</p>
                   <p className="font-medium">{emergency.hospital?.name || 'Hospital'}</p>
                   <p className="text-sm text-foreground mt-0.5">{emergency.contactPerson} • {emergency.contactPhone}</p>
-                  <p className="text-sm text-muted-foreground mt-1 flex items-start gap-1"><MapPin className="w-4 h-4 shrink-0 mt-0.5"/> {emergency.address}, {emergency.city}</p>
-                  <Link href={`/map?emergencyId=${encodeURIComponent(emergency._id)}`} className="mt-3 inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:text-destructive">
-                    <MapPin className="h-4 w-4" /> View nearby resources
-                  </Link>
+                  <p className="text-sm text-muted-foreground mt-1 flex items-start gap-1"><MapPin className="w-4 h-4 shrink-0 mt-0.5"/> {emergencyLocation ? `${emergency.address}, ${emergency.city}` : 'Location unavailable'}</p>
+                  {emergencyLocation && (
+                    <Link href={`/map?emergencyId=${encodeURIComponent(emergency._id)}`} className="mt-3 inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:text-destructive">
+                      <MapPin className="h-4 w-4" /> View nearby resources
+                    </Link>
+                  )}
                 </div>
 
                 {emergency.notes && (
@@ -249,6 +332,12 @@ export default function EmergencyDetailPage() {
                 {(user?.role === 'HOSPITAL' || user?.role === 'ADMIN') && emergency.status !== 'CANCELLED' && emergency.status !== 'FULFILLED' && (
                   <Button onClick={() => updateStatus('CANCELLED')} variant="outline" className="w-full text-red-500 hover:text-red-400 hover:bg-red-500/10 border-red-500/20">
                     Cancel Request
+                  </Button>
+                )}
+                {canConfirmReceipt && (
+                  <Button onClick={handleConfirmReceipt} disabled={receiptPending} className="w-full">
+                    <Check className="mr-2 h-4 w-4" />
+                    {receiptPending ? 'Confirming receipt...' : selectedMatch?.resourceType === 'DONOR' ? 'Confirm donation received' : 'Confirm blood receipt'}
                   </Button>
                 )}
               </div>
@@ -313,7 +402,7 @@ export default function EmergencyDetailPage() {
                           </div>
 
                           <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground mt-1">
-                            <div className="flex items-center gap-1"><MapPin className="w-3 h-3"/> {match.distanceKm.toFixed(1)} km</div>
+                            <div className="flex items-center gap-1"><MapPin className="w-3 h-3"/> {formatDistanceKm(match.distanceKm)}</div>
                             <div className="flex items-center gap-1"><Droplets className="w-3 h-3"/> {match.availableQuantity} Units</div>
                           </div>
                           
@@ -340,6 +429,19 @@ export default function EmergencyDetailPage() {
                                   Accept
                                 </Button>
                               </div>
+                            )}
+                            {emergency.selectedMatchId === match._id && (
+                              <Badge variant="default" className="bg-emerald-600">SELECTED</Badge>
+                            )}
+                            {canSelectResource && ['ACCEPTED', 'RESERVED'].includes(match.status) && (
+                              <Button
+                                size="sm"
+                                className="h-7 text-xs"
+                                disabled={selectionPending}
+                                onClick={() => handleSelectResource(match._id)}
+                              >
+                                {selectionPending ? 'Selecting...' : 'Select resource'}
+                              </Button>
                             )}
                           </div>
                         </CardContent>

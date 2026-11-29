@@ -15,6 +15,7 @@ import {
 } from '@/lib/services/reservation.service';
 import { Reservation } from '@/models/Reservation';
 import { findAllocatableInventory, getAllocatableInventoryUnits } from '@/lib/services/inventory.service';
+import { enqueueEmergencyAlertEvent } from '@/lib/services/emergency-alert.service';
 export { rankResources } from '@/lib/engine/matching-policy';
 
 const getAuditLogModel = () => mongoose.models.AuditLog || mongoose.model('AuditLog', new mongoose.Schema({}, { strict: false }));
@@ -429,7 +430,24 @@ export async function runMatchingEngine(emergencyRequestId: string, userId: stri
     ? new Date(Date.now() + request.responseTimeoutMinutes * 60 * 1000)
     : undefined;
   request.matchCount = createdMatches.length;
-  await request.save();
+  if (createdMatches.length > 0 || request.severity !== 'CRITICAL') {
+    await request.save();
+  } else {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        await request.save({ session });
+        await enqueueEmergencyAlertEvent(
+          request._id.toString(),
+          'NO_SUITABLE_RESOURCES',
+          request.escalationLevel,
+          session
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+  }
 
   await deliverMatchNotifications(request, createdMatches);
 
@@ -506,7 +524,7 @@ export async function getMatchesForRequest(emergencyRequestId: string, userId?: 
   if (role === 'BLOOD_BANK' && userId) matchQuery.resourceUserId = userId;
   const matches = await Match.find(matchQuery)
     .sort({ rank: 1, _id: 1 })
-    .select('_id emergencyRequestId resourceType resourceId resourceUserId status rank score reasons compatibilityType notifiedAt respondedAt createdAt updatedAt')
+    .select('_id emergencyRequestId resourceType resourceId resourceUserId status rank score distanceKm availableQuantity isVerified reasons compatibilityType notifiedAt respondedAt createdAt updatedAt')
     .populate('resourceUserId', '_id name role verificationStatus');
 
   // resourceId is intentionally polymorphic in Match, so Mongoose cannot
@@ -648,80 +666,56 @@ export async function respondToMatch(matchId: string, userId: string, accept: bo
   const AuditLogModel = getAuditLogModel();
 
   if (accept) {
-    if (match.resourceType === 'BLOOD_BANK') {
-      const session = await mongoose.startSession();
-      let reservation: InstanceType<typeof Reservation> | undefined;
-      try {
-        await session.withTransaction(async () => {
-          const claimedMatch = await Match.findOneAndUpdate(
-            {
-              _id: match._id,
-              resourceUserId: userId,
-              status: { $in: ['PENDING', 'NOTIFIED'] },
+    const session = await mongoose.startSession();
+    let reservation: InstanceType<typeof Reservation> | undefined;
+    try {
+      await session.withTransaction(async () => {
+        const claimedMatch = await Match.findOneAndUpdate(
+          {
+            _id: match._id,
+            resourceUserId: userId,
+            status: { $in: ['PENDING', 'NOTIFIED'] },
+          },
+          { $set: { status: 'ACCEPTED', respondedAt: new Date() } },
+          { new: true, session }
+        );
+        if (!claimedMatch) throw new Error('Match already responded to');
+        reservation = await reserveAcceptedMatch(
+          claimedMatch._id.toString(),
+          { userId, userName: 'Resource User' },
+          session
+        );
+        match.status = 'RESERVED';
+        match.respondedAt = claimedMatch.respondedAt;
+      });
+    } catch (error) {
+      if (error instanceof InsufficientStockError) {
+        const declinedMatch = await Match.findOneAndUpdate(
+          {
+            _id: match._id,
+            resourceUserId: userId,
+            status: { $in: ['PENDING', 'NOTIFIED'] },
+          },
+          {
+            $set: {
+              status: 'DECLINED',
+              respondedAt: new Date(),
+              declineReason: error.message,
             },
-            { $set: { status: 'ACCEPTED', respondedAt: new Date() } },
-            { new: true, session }
-          );
-          if (!claimedMatch) throw new Error('Match already responded to');
-
-          const currentRequest = await EmergencyRequest.findById(request._id).session(session);
-          if (!currentRequest) throw new Error('Associated emergency request not found');
-
-          reservation = await reserveAcceptedMatch(
-            claimedMatch._id.toString(),
-            { userId, userName: 'Resource User' },
-            session
-          );
-          currentRequest.responseCount += 1;
-          if (currentRequest.responseCount === 1) currentRequest.firstResponseAt = new Date();
-          if (currentRequest.status === 'RESOURCES_NOTIFIED' || currentRequest.status === 'ESCALATED') {
-            currentRequest.status = 'RESPONSES_RECEIVED';
-          }
-          await currentRequest.save({ session });
-          match.status = 'RESERVED';
-          match.respondedAt = claimedMatch.respondedAt;
-        });
-      } catch (error) {
-        if (error instanceof InsufficientStockError) {
-          const declinedMatch = await Match.findOneAndUpdate(
-            {
-              _id: match._id,
-              resourceUserId: userId,
-              status: { $in: ['PENDING', 'NOTIFIED'] },
-            },
-            {
-              $set: {
-                status: 'DECLINED',
-                respondedAt: new Date(),
-                declineReason: error.message,
-              },
-            },
-            { new: true }
-          );
-          if (declinedMatch) {
-            const currentRequest = await EmergencyRequest.findById(request._id);
-            if (currentRequest) await escalateAfterDecline(declinedMatch, currentRequest, userId);
-          }
+          },
+          { new: true }
+        );
+        if (declinedMatch) {
+          const currentRequest = await EmergencyRequest.findById(request._id);
+          if (currentRequest) await escalateAfterDecline(declinedMatch, currentRequest, userId);
         }
-        throw error;
-      } finally {
-        await session.endSession();
       }
-      if (!reservation) throw new Error('Reservation transaction did not complete');
-      await notifyReservationCreated(reservation, { userId, userName: 'Resource User' });
-    } else {
-      match.status = 'ACCEPTED';
-      match.respondedAt = new Date();
-      await match.save();
-      await reserveAcceptedMatch(match._id.toString(), { userId, userName: 'Resource User' });
-
-      request.responseCount += 1;
-      if (request.responseCount === 1) request.firstResponseAt = new Date();
-      if (request.status === 'RESOURCES_NOTIFIED' || request.status === 'ESCALATED') {
-        request.status = 'RESPONSES_RECEIVED';
-      }
-      await request.save();
+      throw error;
+    } finally {
+      await session.endSession();
     }
+    if (!reservation) throw new Error('Reservation transaction did not complete');
+    await notifyReservationCreated(reservation, { userId, userName: 'Resource User' });
 
     await AuditLogModel.create({
       userId,
@@ -855,11 +849,35 @@ async function escalateAfterDecline(
   if (acceptedMatch) return;
 
   const message = 'No suitable compatible stock is currently available. The emergency request remains open and escalated.';
-  const escalatedRequest = await EmergencyRequest.findOneAndUpdate(
-    { _id: request._id, matchingMessage: { $ne: message } },
-    { $set: { status: 'ESCALATED', matchingMessage: message }, $inc: { escalationLevel: 1 } },
-    { new: true }
-  );
+  let escalatedRequest: InstanceType<typeof EmergencyRequest> | null = null;
+  if (request.severity === 'CRITICAL') {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        escalatedRequest = await EmergencyRequest.findOneAndUpdate(
+          { _id: request._id, matchingMessage: { $ne: message } },
+          { $set: { status: 'ESCALATED', matchingMessage: message }, $inc: { escalationLevel: 1 } },
+          { new: true, session }
+        );
+        if (escalatedRequest) {
+          await enqueueEmergencyAlertEvent(
+            escalatedRequest._id.toString(),
+            'NO_SUITABLE_RESOURCES',
+            escalatedRequest.escalationLevel,
+            session
+          );
+        }
+      });
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    escalatedRequest = await EmergencyRequest.findOneAndUpdate(
+      { _id: request._id, matchingMessage: { $ne: message } },
+      { $set: { status: 'ESCALATED', matchingMessage: message }, $inc: { escalationLevel: 1 } },
+      { new: true }
+    );
+  }
   if (!escalatedRequest) return;
 
   await createNotification({

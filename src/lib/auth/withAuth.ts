@@ -3,6 +3,12 @@ import { verifyAccessToken, UserTokenPayload, UserRole } from './jwt';
 import { COOKIE_NAMES } from './cookies';
 import { connectToDatabase } from '@/lib/db/mongodb';
 import { User } from '@/models/User';
+import { canMaintainSession } from '@/lib/auth/account-status';
+import {
+  isRefreshFamilyActive,
+  revokeRefreshFamily,
+  revokeUserRefreshFamilies,
+} from '@/lib/auth/refresh-family';
 
 export interface AuthenticatedContext {
   user: UserTokenPayload;
@@ -50,23 +56,32 @@ export function withAuth(
 
       await connectToDatabase();
       const currentUser = await User.findById(decoded.userId).select(
-        '_id email name role isActive verificationStatus'
+        '_id email name role isActive verificationStatus __v'
       );
-      if (!currentUser || !currentUser.isActive) {
+      if (!currentUser) {
         return NextResponse.json(
           { success: false, message: 'Account not found or has been deactivated.' },
           { status: 403 }
         );
       }
 
-      // Suspended or rejected accounts cannot use any API
-      if (
-        currentUser.verificationStatus === 'SUSPENDED' ||
-        currentUser.verificationStatus === 'REJECTED'
-      ) {
+      if (!canMaintainSession(currentUser.isActive, currentUser.verificationStatus)) {
+        await revokeUserRefreshFamilies(currentUser._id);
         return NextResponse.json(
-          { success: false, message: 'Account has been suspended or rejected.' },
+          { success: false, message: 'Account has been suspended, rejected, or deactivated.' },
           { status: 403 }
+        );
+      }
+
+      if (!await isRefreshFamilyActive(
+        decoded.sessionId,
+        currentUser._id.toString(),
+        currentUser.__v
+      )) {
+        await revokeRefreshFamily(decoded.sessionId, currentUser._id.toString());
+        return NextResponse.json(
+          { success: false, message: 'Session is invalid or has been revoked.' },
+          { status: 401 }
         );
       }
 

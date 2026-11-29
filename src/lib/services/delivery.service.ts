@@ -4,9 +4,11 @@ import { BloodBank } from '@/models/BloodBank';
 import { EmergencyRequest } from '@/models/EmergencyRequest';
 import { Hospital } from '@/models/Hospital';
 import { Match } from '@/models/Match';
+import { Donor } from '@/models/Donor';
 import { Reservation } from '@/models/Reservation';
 import { createNotification } from '@/lib/services/notification.service';
 import { fulfillRequestReservations } from '@/lib/services/reservation.service';
+import { resolveEmergencyAlerts } from '@/lib/services/emergency-alert.service';
 
 export class DeliveryWorkflowError extends Error {
   constructor(message: string, readonly status: 403 | 404 | 409) {
@@ -39,21 +41,20 @@ export async function confirmBloodReceipt(requestId: string, hospitalUserId: str
         throw new DeliveryWorkflowError('You do not have access to this request.', 403);
       }
 
-      const matchQuery: Record<string, unknown> = {
+      if (!request.selectedMatchId) {
+        throw new DeliveryWorkflowError('Select a reserved resource before confirming receipt.', 409);
+      }
+      const selectedMatch = await Match.findOne({
+        _id: request.selectedMatchId,
         emergencyRequestId: request._id,
-        resourceType: 'BLOOD_BANK',
-        status: { $in: ['ACCEPTED', 'RESERVED', 'FULFILLED'] },
-      };
-      if (request.selectedMatchId) matchQuery._id = request.selectedMatchId;
-      const bloodBankMatch = await Match.findOne(matchQuery)
-        .sort({ rank: 1, _id: 1 })
-        .session(session);
-      if (!bloodBankMatch) {
-        throw new DeliveryWorkflowError('This request has no accepted blood bank match.', 409);
+        status: { $in: ['RESERVED', 'FULFILLED'] },
+      }).session(session);
+      if (!selectedMatch) {
+        throw new DeliveryWorkflowError('The selected resource is not an accepted reservation.', 409);
       }
 
       if (request.status === 'FULFILLED') {
-        if (bloodBankMatch.status !== 'FULFILLED' || !request.fulfilledAt) {
+        if (selectedMatch.status !== 'FULFILLED' || !request.fulfilledAt) {
           throw new DeliveryWorkflowError('The request has an inconsistent fulfillment status.', 409);
         }
         result = {
@@ -65,44 +66,52 @@ export async function confirmBloodReceipt(requestId: string, hospitalUserId: str
         return;
       }
 
-      const eligibleStatuses = [
-        'RESOURCES_NOTIFIED',
-        'RESPONSES_RECEIVED',
-        'RESOURCE_SELECTED',
-        'RESERVED',
-        'PROCESSING',
-        'IN_TRANSIT',
-        'ESCALATED',
-      ];
+      const eligibleStatuses = ['RESERVED', 'PROCESSING', 'IN_TRANSIT'];
       if (!eligibleStatuses.includes(request.status)) {
         throw new DeliveryWorkflowError(`A ${request.status.toLowerCase()} request cannot be marked as received.`, 409);
       }
 
-      const bloodBank = await BloodBank.findById(bloodBankMatch.resourceId)
-        .select('name userId')
-        .session(session);
-      if (!bloodBank || bloodBank.userId.toString() !== bloodBankMatch.resourceUserId.toString()) {
-        throw new DeliveryWorkflowError('The matched blood bank could not be found.', 409);
+      if (selectedMatch.resourceType === 'BLOOD_BANK') {
+        const bloodBank = await BloodBank.findOne({
+          _id: selectedMatch.resourceId,
+          userId: selectedMatch.resourceUserId,
+        }).select('_id').session(session);
+        if (!bloodBank) {
+          throw new DeliveryWorkflowError('The matched blood bank could not be found.', 409);
+        }
+      } else {
+        const donor = await Donor.findOne({
+          _id: selectedMatch.resourceId,
+          userId: selectedMatch.resourceUserId,
+        }).select('_id').session(session);
+        if (!donor) {
+          throw new DeliveryWorkflowError('The matched donor could not be found.', 409);
+        }
       }
 
       const activeReservation = await Reservation.findOne({
         emergencyRequestId: request._id,
-        matchId: bloodBankMatch._id,
+        matchId: selectedMatch._id,
+        resourceUserId: selectedMatch.resourceUserId,
+        ...(selectedMatch.resourceType === 'BLOOD_BANK'
+          ? { bloodBankId: selectedMatch.resourceId }
+          : { donorId: selectedMatch.resourceId }),
         status: 'ACTIVE',
       }).session(session);
       if (!activeReservation) {
-        throw new DeliveryWorkflowError('The accepted blood bank reservation is no longer active.', 409);
+        throw new DeliveryWorkflowError('The selected resource reservation is no longer active.', 409);
       }
 
       const fulfilledAt = new Date();
       const updatedRequest = await EmergencyRequest.findOneAndUpdate(
         { _id: request._id, hospitalId: hospital._id, status: request.status },
-        { $set: { status: 'FULFILLED', fulfilledAt } },
+        { $set: { status: 'FULFILLED', fulfilledAt, quantityFulfilled: request.quantity } },
         { new: true, session }
       );
       if (!updatedRequest) {
         throw new DeliveryWorkflowError('The request status changed; refresh and try again.', 409);
       }
+      await resolveEmergencyAlerts(request._id.toString(), 'FULFILLED', session);
 
       await fulfillRequestReservations(
         request._id.toString(),
@@ -111,9 +120,9 @@ export async function confirmBloodReceipt(requestId: string, hospitalUserId: str
       );
 
       await createNotification({
-        userId: bloodBankMatch.resourceUserId.toString(),
+        userId: selectedMatch.resourceUserId.toString(),
         type: 'FULFILLMENT_UPDATE',
-        title: 'Blood delivery received',
+        title: selectedMatch.resourceType === 'BLOOD_BANK' ? 'Blood delivery received' : 'Blood donation received',
         message: `${hospital.name} confirmed receipt of ${request.quantity} units of ${request.bloodGroup} ${request.component} for request ${request.requestId}.`,
         severity: request.severity,
         referenceType: 'EMERGENCY_RECEIPT',

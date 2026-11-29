@@ -1,6 +1,7 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
 
 export interface IUserDocument extends Document {
+  __v: number;
   email: string;
   password: string;
   name: string;

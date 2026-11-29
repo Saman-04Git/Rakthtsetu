@@ -6,6 +6,8 @@ import { Verification } from '@/models/Verification';
 import { Donor } from '@/models/Donor';
 import { createAuditLog } from '@/lib/services/audit.service';
 import { z } from 'zod';
+import { canMaintainSession } from '@/lib/auth/account-status';
+import { revokeUserRefreshFamilies } from '@/lib/auth/refresh-family';
 
 const verificationUpdateSchema = z.object({
   userId: z.string().min(1),
@@ -70,6 +72,28 @@ export const PATCH = withAuth(async (req, context) => {
     }
 
     const previousState = { verificationStatus: user.verificationStatus };
+    const invalidateSessions =
+      !canMaintainSession(user.isActive, user.verificationStatus) ||
+      !canMaintainSession(user.isActive, parsed.data.status);
+
+    const updatedUser = await User.findOneAndUpdate(
+      { _id: user._id, __v: user.__v },
+      {
+        $set: { verificationStatus: parsed.data.status },
+        ...(invalidateSessions ? { $inc: { __v: 1 } } : {}),
+      },
+      { new: true, runValidators: true }
+    );
+    if (!updatedUser) {
+      return NextResponse.json(
+        { success: false, message: 'Account status changed concurrently. Please retry.' },
+        { status: 409 }
+      );
+    }
+    user.verificationStatus = updatedUser.verificationStatus;
+    user.__v = updatedUser.__v;
+    if (invalidateSessions) await revokeUserRefreshFamilies(user._id);
+
     const verification = await Verification.findOneAndUpdate(
       { userId: user._id },
       {
@@ -88,9 +112,6 @@ export const PATCH = withAuth(async (req, context) => {
       },
       { upsert: true, new: true }
     );
-
-    user.verificationStatus = parsed.data.status;
-    await user.save();
 
     await createAuditLog({
       userId: context.user.userId,

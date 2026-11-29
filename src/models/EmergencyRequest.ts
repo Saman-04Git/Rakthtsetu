@@ -84,8 +84,18 @@ const EmergencyRequestSchema = new Schema<IEmergencyRequest>(
     cancelledAt: { type: Date },
     cancellationReason: { type: String },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    toJSON: { virtuals: true },
+  }
 );
+
+EmergencyRequestSchema.virtual('hospital', {
+  ref: 'Hospital',
+  localField: 'hospitalId',
+  foreignField: '_id',
+  justOne: true,
+});
 
 EmergencyRequestSchema.index({ requestId: 1 }, { unique: true });
 EmergencyRequestSchema.index({ submissionKey: 1 }, { unique: true, sparse: true });

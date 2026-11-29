@@ -7,19 +7,16 @@ import { EmergencyRequest } from '@/models/EmergencyRequest';
 import { Match } from '@/models/Match';
 import { Hospital } from '@/models/Hospital';
 import { getCompatibleDonorGroups, BloodGroup, ComponentType } from '@/lib/engine/compatibility';
+import { getValidGeoLocation, isValidGeoCoordinates } from '@/lib/utils/location';
 
 const RADII = [10, 25, 50, 100];
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'] as const;
 
-function validCoordinate(value: number, min: number, max: number) {
-  return Number.isFinite(value) && value >= min && value <= max;
-}
-
 export const GET = withAuth(async (req, context) => {
   try {
     const params = new URL(req.url).searchParams;
-    let lat = Number(params.get('lat'));
-    let lng = Number(params.get('lng'));
+    let lat = params.has('lat') ? Number(params.get('lat')) : Number.NaN;
+    let lng = params.has('lng') ? Number(params.get('lng')) : Number.NaN;
     const emergencyId = params.get('emergencyId');
     let bloodGroup = params.get('bloodGroup');
     let component = params.get('component');
@@ -51,15 +48,20 @@ export const GET = withAuth(async (req, context) => {
           return NextResponse.json({ success: false, message: 'You do not have access to this request' }, { status: 403 });
         }
       }
-      if (emergency?.location?.coordinates?.length === 2) {
-        [lng, lat] = emergency.location.coordinates;
+      const location = getValidGeoLocation(emergency.location);
+      if (!location) {
+        return NextResponse.json(
+          { success: false, message: 'Location unavailable. The emergency has no valid coordinates.' },
+          { status: 422 }
+        );
       }
+      [lng, lat] = location.coordinates;
       if (emergency) {
         bloodGroup = bloodGroup || emergency.bloodGroup;
         component = component || emergency.component;
       }
     }
-    if (!validCoordinate(lat, -90, 90) || !validCoordinate(lng, -180, 180)) {
+    if (!isValidGeoCoordinates([lng, lat])) {
       return NextResponse.json({ success: false, message: 'A valid location or emergencyId is required' }, { status: 400 });
     }
 

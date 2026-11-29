@@ -191,6 +191,7 @@ function HospitalInventoryView() {
 
 function BloodBankInventoryView() {
   const { user } = useAuth();
+  const role = user?.role;
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [profileMissing, setProfileMissing] = useState(false);
@@ -213,7 +214,7 @@ function BloodBankInventoryView() {
     setProfileMissing(false);
     try {
       // For ADMIN without bloodBankId, we can't fetch all inventory; show a message
-      const url = user?.role === 'ADMIN' ? '/api/inventory?bloodBankId=all' : '/api/inventory';
+      const url = role === 'ADMIN' ? '/api/inventory?bloodBankId=all' : '/api/inventory';
       const res = await fetch(url);
       const data = await res.json();
       if (!res.ok) {
@@ -228,7 +229,7 @@ function BloodBankInventoryView() {
         return;
       }
       setInventory(data.data || []);
-      if (user?.role === 'BLOOD_BANK') {
+      if (role === 'BLOOD_BANK') {
         const statusRes = await fetch('/api/blood-bank/status');
         if (statusRes.ok) {
           const statusData = await statusRes.json();
@@ -242,7 +243,7 @@ function BloodBankInventoryView() {
     } finally {
       setLoading(false);
     }
-  }, [user?.role]);
+  }, [role]);
 
   const updateOperationalStatus = async (value: string) => {
     setStatusSaving(true);

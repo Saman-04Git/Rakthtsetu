@@ -39,6 +39,38 @@ demo mode, the exact validated demo URI, the seed secret, and a connected-databa
 identity check before any deletion. Do not call it unless the disposable local
 demo database is the intended target.
 
+### Recover the local demo admin
+
+For a lost local demo admin password, run the interactive, CLI-only recovery tool
+from the repository root in a trusted terminal:
+
+```powershell
+npm run demo:admin-recover
+```
+
+The tool reads the existing environment without changing `.env.local`. It requires
+development demo mode, the exact local `rakhtsetu_demo` URI, an interactive
+terminal, and a connection verified as the local `rs0` primary on port 27019. It
+does not expose an HTTP endpoint or invoke the seed route.
+
+First type:
+
+```text
+RECOVER admin@demo.rakthsetu.in on rakhtsetu_demo
+```
+
+The tool then reports whether it will create the canonical admin or reset its
+password. Type `CREATE admin@demo.rakthsetu.in` or
+`RESET admin@demo.rakthsetu.in` as shown, then enter and confirm a new
+12-128-character printable ASCII password; password input is hidden.
+
+Creation is allowed only if no admin exists and the canonical email is unused.
+Reset is allowed only for the single active, verified canonical admin. Other
+admins, conflicting accounts, unexpected status, a wrong database, or a
+non-interactive invocation cause the tool to stop without changes. A reset
+invalidates existing sessions. This command is for the disposable local demo
+only; never use it for production or Atlas.
+
 Stop and remove only the demo container with:
 
 ```powershell

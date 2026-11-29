@@ -29,6 +29,7 @@ function alert(
     emergency: {
       requestDisplayId: `RS-${id}`,
       bloodGroup: 'A+',
+      component: 'PRBC',
       requiredUnits: 2,
       hospitalName: 'Synthetic Hospital',
       city: 'Test City',
@@ -84,7 +85,9 @@ test('same-origin API listing and acknowledgment are scoped for all four roles',
     };
     const api = createEmergencyAlertApi(userId, role, fetcher);
 
-    assert.deepEqual((await api.list()).map((entry) => entry.id), [`for-${role}`]);
+    const listedAlerts = await api.list();
+    assert.deepEqual(listedAlerts.map((entry) => entry.id), [`for-${role}`]);
+    assert.equal(listedAlerts[0].emergency.component, 'PRBC');
     assert.deepEqual(calls[0], {
       input: '/api/emergency-alerts',
       init: {
@@ -104,6 +107,7 @@ test('same-origin API listing and acknowledgment are scoped for all four roles',
 
     const acknowledged = await api.acknowledge(`for-${role}`);
     assert.equal(acknowledged.status, 'ACKNOWLEDGED');
+    assert.equal(acknowledged.emergency.component, 'PRBC');
     assert.equal(acknowledged.emergency.status, 'RESOURCES_NOTIFIED');
     assert.equal(calls[2].input, `/api/emergency-alerts/for-${role}/acknowledge`);
     assert.equal(calls[2].init?.method, 'POST');

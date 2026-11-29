@@ -1,4 +1,4 @@
-import type { RequestStatus, BloodGroup } from '@/lib/engine/compatibility';
+import type { RequestStatus, BloodGroup, ComponentType } from '@/lib/engine/compatibility';
 import type {
   EmergencyAlertEventType,
   EmergencyAlertRecipientRole,
@@ -23,6 +23,7 @@ export interface EmergencyAlertItem {
   emergency: {
     requestDisplayId: string;
     bloodGroup: BloodGroup;
+    component: ComponentType;
     requiredUnits: number;
     hospitalName: string;
     city: string;

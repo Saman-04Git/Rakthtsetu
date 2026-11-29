@@ -40,7 +40,7 @@ export default function CommandCenterPage() {
   const load = useCallback(async () => {
     try {
       const params = new URLSearchParams({ ...filters, days: '30' });
-      const response = await fetch(`/api/command-center?${params}`);
+      const response = await fetch(`/api/command-center?${params}`, { cache: 'no-store' });
       const payload = await response.json();
       if (!response.ok || !payload.success) throw new Error(payload.message || 'Unable to load command center');
       setData(payload.data);
@@ -54,7 +54,7 @@ export default function CommandCenterPage() {
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 15000);
+    const timer = setInterval(() => void load(), 5000);
     return () => clearInterval(timer);
   }, [load]);
 

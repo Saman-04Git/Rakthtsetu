@@ -7,6 +7,7 @@ import {
 } from './helpers/mongodb-test-setup.ts';
 import { AuditLog } from '../src/models/AuditLog.ts';
 import { BloodBank } from '../src/models/BloodBank.ts';
+import { Donor } from '../src/models/Donor.ts';
 import { EmergencyAlert } from '../src/models/EmergencyAlert.ts';
 import { EmergencyAlertOutbox } from '../src/models/EmergencyAlertOutbox.ts';
 import { Escalation } from '../src/models/Escalation.ts';
@@ -22,6 +23,7 @@ import { createRefreshFamily } from '../src/lib/auth/refresh-family.ts';
 let connectToDatabase: typeof import('../src/lib/db/mongodb.ts').connectToDatabase;
 let createEmergencyRequest: typeof import('../src/lib/services/emergency.service.ts').createEmergencyRequest;
 let updateEmergencyStatus: typeof import('../src/lib/services/emergency.service.ts').updateEmergencyStatus;
+let runMatchingEngine: typeof import('../src/lib/services/matching.service.ts').runMatchingEngine;
 let enqueueEmergencyAlertEvent: typeof import('../src/lib/services/emergency-alert.service.ts').enqueueEmergencyAlertEvent;
 let processEmergencyAlertOutboxBatch: typeof import('../src/lib/services/emergency-alert.service.ts').processEmergencyAlertOutboxBatch;
 let escalateTimedOutRequest: typeof import('../src/lib/services/response.service.ts').escalateTimedOutRequest;
@@ -36,6 +38,7 @@ const prefix = `emergency-alert-test-${Date.now()}`;
 const created = {
   users: [] as mongoose.Types.ObjectId[],
   hospitals: [] as mongoose.Types.ObjectId[],
+  donors: [] as mongoose.Types.ObjectId[],
   banks: [] as mongoose.Types.ObjectId[],
   inventory: [] as mongoose.Types.ObjectId[],
   requests: [] as mongoose.Types.ObjectId[],
@@ -47,6 +50,7 @@ async function loadServices() {
   if (servicesLoaded) return;
   ({ connectToDatabase } = await import('../src/lib/db/mongodb.ts'));
   ({ createEmergencyRequest, updateEmergencyStatus } = await import('../src/lib/services/emergency.service.ts'));
+  ({ runMatchingEngine } = await import('../src/lib/services/matching.service.ts'));
   ({ enqueueEmergencyAlertEvent, processEmergencyAlertOutboxBatch } = await import('../src/lib/services/emergency-alert.service.ts'));
   ({ escalateTimedOutRequest } = await import('../src/lib/services/response.service.ts'));
   ({ signAccessToken } = await import('../src/lib/auth/jwt.ts'));
@@ -64,7 +68,7 @@ async function requireTestDatabase() {
   await assertTestDatabaseIdentity();
 }
 
-async function makeUser(role: 'HOSPITAL' | 'BLOOD_BANK' | 'ADMIN', suffix: string) {
+async function makeUser(role: 'HOSPITAL' | 'BLOOD_BANK' | 'DONOR' | 'ADMIN', suffix: string) {
   const user = await User.create({
     email: `${prefix}-${suffix}@example.invalid`,
     password: 'integration-test-password',
@@ -162,6 +166,7 @@ async function cleanup() {
   await EmergencyAlert.deleteMany({ emergencyId: { $in: created.requests } });
   await Notification.deleteMany({ userId: { $in: created.users } });
   await Match.deleteMany({ _id: { $in: created.matches } });
+  await Donor.deleteMany({ _id: { $in: created.donors } });
   await Escalation.deleteMany({ emergencyRequestId: { $in: created.requests } });
   await EmergencyRequest.deleteMany({ _id: { $in: created.requests } });
   await AuditLog.deleteMany({ entityId: { $in: created.requests } });
@@ -172,6 +177,7 @@ async function cleanup() {
   await User.deleteMany({ _id: { $in: created.users } });
   created.users.length = 0;
   created.hospitals.length = 0;
+  created.donors.length = 0;
   created.banks.length = 0;
   created.inventory.length = 0;
   created.requests.length = 0;
@@ -186,6 +192,105 @@ afterEach(async () => {
 after(async () => {
   await cleanup();
   if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
+});
+
+test('donor alerts API delivers only that donor\'s pending matching alert', async () => {
+  await requireTestDatabase();
+  const hospitalUser = await makeUser('HOSPITAL', 'pending-alert-owner');
+  const hospital = await makeHospital(hospitalUser._id, 'pending-alert-owner');
+  const emergency = await makeCriticalRequest(
+    hospitalUser,
+    hospital,
+    'pending-donor-alert'
+  );
+  const donorUser = await makeUser('DONOR', 'pending-alert-donor');
+  const donor = await Donor.create({
+    userId: donorUser._id,
+    bloodGroup: 'A+',
+    address: 'Integration Test Address',
+    city: 'Test City',
+    state: 'Test State',
+    pincode: '400001',
+    location: { type: 'Point', coordinates: [72.8777, 19.076] },
+    availabilityStatus: 'AVAILABLE',
+    isAvailable: true,
+    availabilityRadius: 20,
+    emergencyNotificationsEnabled: true,
+  });
+  created.donors.push(donor._id);
+  const match = await Match.create({
+    emergencyRequestId: emergency._id,
+    resourceType: 'DONOR',
+    resourceId: donor._id,
+    resourceUserId: donorUser._id,
+    score: 90,
+    rank: 1,
+    factors: {
+      compatibilityScore: 100,
+      availabilityScore: 100,
+      distanceScore: 90,
+      verificationScore: 100,
+      responseReliabilityScore: 80,
+      urgencyScore: 90,
+    },
+    compatibilityType: 'EXACT',
+    distanceKm: 1,
+    availableQuantity: 1,
+    isVerified: true,
+    reasons: [],
+    status: 'NOTIFIED',
+  });
+  created.matches.push(match._id);
+
+  await enqueueEmergencyAlertEvent(emergency._id.toString(), 'EMERGENCY_CREATED', 0);
+  assert.equal(
+    await EmergencyAlert.countDocuments({
+      emergencyId: emergency._id,
+      recipientUserId: donorUser._id,
+    }),
+    0
+  );
+  assert.equal(
+    await EmergencyAlertOutbox.countDocuments({
+      emergencyId: emergency._id,
+      recipientUserId: donorUser._id,
+      status: 'PENDING',
+    }),
+    1
+  );
+
+  const response = await callApi(
+    listAlerts,
+    '/api/emergency-alerts',
+    await makeToken(donorUser)
+  );
+  assert.equal(response.status, 200);
+  const body = await response.json() as {
+    data: Array<{
+      emergencyId: string;
+      recipientUserId: string;
+      emergency: { component: string };
+    }>;
+  };
+  assert.equal(body.data.length, 1);
+  assert.equal(body.data[0].emergencyId, emergency._id.toString());
+  assert.equal(body.data[0].recipientUserId, donorUser._id.toString());
+  assert.equal(body.data[0].emergency.component, emergency.component);
+  assert.equal(
+    await EmergencyAlertOutbox.countDocuments({
+      emergencyId: emergency._id,
+      recipientUserId: donorUser._id,
+      status: 'DELIVERED',
+    }),
+    1
+  );
+  assert.ok(
+    await EmergencyAlertOutbox.exists({
+      emergencyId: emergency._id,
+      recipientUserId: hospitalUser._id,
+      status: 'PENDING',
+    })
+  );
 });
 
 test('critical alert events are idempotent, delivered privately, and recipient scoped', async () => {
@@ -285,6 +390,7 @@ test('critical alert events are idempotent, delivered privately, and recipient s
     .listActiveEmergencyAlerts(hospitalUser._id.toString());
   assert.equal(ownAlerts.length, 1);
   assert.equal(ownAlerts[0].emergency.requestDisplayId, emergency.requestId);
+  assert.equal(ownAlerts[0].emergency.component, emergency.component);
   assert.equal('patientReference' in ownAlerts[0].emergency, false);
   const message = (await Notification.findOne({ userId: hospitalUser._id, referenceType: 'EMERGENCY_ALERT' }))?.message;
   assert.ok(message);
@@ -296,9 +402,12 @@ test('critical alert events are idempotent, delivered privately, and recipient s
   assert.equal(unauthenticated.status, 401);
   const listResponse = await callApi(listAlerts, '/api/emergency-alerts', adminToken);
   assert.equal(listResponse.status, 200);
-  const listBody = await listResponse.json() as { data: Array<{ recipientUserId: string }> };
+  const listBody = await listResponse.json() as {
+    data: Array<{ recipientUserId: string; emergency: { component: string } }>;
+  };
   assert.equal(listBody.data.length, 1);
   assert.equal(listBody.data[0].recipientUserId, adminUser._id.toString());
+  assert.equal(listBody.data[0].emergency.component, emergency.component);
 
   const adminAlert = await EmergencyAlert.findOne({
     emergencyId: emergency._id,
@@ -679,4 +788,64 @@ test('timeout escalation and no-resource matching produce deterministic events',
     emergencyId: emergency._id,
   });
   assert.deepEqual(types.sort(), ['CRITICAL_CREATED', 'ESCALATED', 'NO_RESOURCES']);
+});
+
+test('critical timeout escalation cannot extend the response window past required-by', async () => {
+  await requireTestDatabase();
+  const hospitalUser = await makeUser('HOSPITAL', 'deadline-cap-owner');
+  const hospital = await makeHospital(hospitalUser._id, 'deadline-cap-owner');
+  const emergency = await makeCriticalRequest(hospitalUser, hospital, 'deadline-cap');
+  const requiredBy = new Date(Date.now() + 2 * 60 * 1000);
+  emergency.requiredBy = requiredBy;
+  emergency.responseTimeoutMinutes = 15;
+  emergency.searchRadiusKm = 100;
+  emergency.status = 'RESOURCES_NOTIFIED';
+  emergency.responseDeadline = new Date(Date.now() - 1000);
+  await emergency.save();
+
+  const result = await escalateTimedOutRequest(
+    emergency._id.toString(),
+    hospitalUser._id.toString()
+  );
+
+  assert.equal(result.request?.responseDeadline?.getTime(), requiredBy.getTime());
+});
+
+test('critical matching uses the configured response window capped by required-by', async () => {
+  await requireTestDatabase();
+  const hospitalUser = await makeUser('HOSPITAL', 'initial-deadline-owner');
+  const hospital = await makeHospital(hospitalUser._id, 'initial-deadline-owner');
+  const donorUser = await makeUser('DONOR', 'initial-deadline-donor');
+  const donor = await Donor.create({
+    userId: donorUser._id,
+    bloodGroup: 'A+',
+    address: 'Integration Test Address',
+    city: 'Test City',
+    state: 'Test State',
+    pincode: '400001',
+    location: { type: 'Point', coordinates: [72.8777, 19.076] },
+    availabilityStatus: 'AVAILABLE',
+    isAvailable: true,
+    availabilityRadius: 20,
+    emergencyNotificationsEnabled: true,
+  });
+  created.donors.push(donor._id);
+  const emergency = await makeCriticalRequest(
+    hospitalUser,
+    hospital,
+    'initial-deadline'
+  );
+  const requiredBy = new Date(Date.now() + 2 * 60 * 1000);
+  emergency.requiredBy = requiredBy;
+  await emergency.save();
+
+  const matches = await runMatchingEngine(
+    emergency._id.toString(),
+    hospitalUser._id.toString()
+  );
+  assert.ok(matches.length > 0);
+
+  const updatedEmergency = await EmergencyRequest.findById(emergency._id);
+  assert.equal(updatedEmergency?.responseTimeoutMinutes, 15);
+  assert.equal(updatedEmergency?.responseDeadline?.getTime(), requiredBy.getTime());
 });

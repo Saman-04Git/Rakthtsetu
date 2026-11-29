@@ -37,18 +37,34 @@ export default function NotificationsPage() {
 
   useEffect(() => {
     fetchNotifications();
-    const interval = setInterval(fetchNotifications, 15000);
+    const interval = setInterval(fetchNotifications, 5000);
     return () => clearInterval(interval);
   }, []);
 
   const markAllRead = async () => {
-    await fetch('/api/notifications/read-all', { method: 'POST' });
-    setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
+    setError(null);
+    try {
+      const response = await fetch('/api/notifications/read-all', { method: 'POST' });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || 'Failed to mark notifications as read');
+      setNotifications((previous) => previous.map((notification) => ({ ...notification, isRead: true })));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Failed to mark notifications as read');
+    }
   };
 
   const markRead = async (id: string) => {
-    await fetch(`/api/notifications/${id}/read`, { method: 'PATCH' });
-    setNotifications(prev => prev.map(n => n._id === id ? { ...n, isRead: true } : n));
+    setError(null);
+    try {
+      const response = await fetch(`/api/notifications/${id}/read`, { method: 'PATCH' });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || 'Failed to mark notification as read');
+      setNotifications((previous) => previous.map((notification) =>
+        notification._id === id ? { ...notification, isRead: true } : notification
+      ));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Failed to mark notification as read');
+    }
   };
 
   const filtered = notifications.filter(n => {

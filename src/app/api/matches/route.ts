@@ -5,6 +5,7 @@ import { Match } from '@/models/Match';
 import { BloodBank } from '@/models/BloodBank';
 import { Donor } from '@/models/Donor';
 import {
+  addMatchResponseAvailability,
   escalateMatchIfInsufficientStock,
   recoverStaleMatchingRequests,
 } from '@/lib/services/matching.service';
@@ -117,9 +118,10 @@ export const GET = withAuth(async (req, context) => {
       })
     );
 
+    const matchesWithAvailability = await addMatchResponseAvailability(enriched);
     return NextResponse.json({
       success: true,
-      data: enriched,
+      data: matchesWithAvailability,
       total,
       page,
       limit: limitParam,

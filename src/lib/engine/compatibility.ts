@@ -165,7 +165,7 @@ export const SEVERITY_CONFIG: Record<
     label: 'Critical',
     color: 'red',
     initialRadiusKm: 10,
-    maxResponseTimeMinutes: 5,
+    maxResponseTimeMinutes: 15,
   },
   HIGH: {
     label: 'High',
@@ -223,6 +223,15 @@ export const ACTIVE_STATUSES: RequestStatus[] = [
 ];
 
 export const TERMINAL_STATUSES: RequestStatus[] = ['FULFILLED', 'CANCELLED', 'EXPIRED'];
+
+export function calculateResponseDeadline(
+  startedAt: Date,
+  responseTimeoutMinutes: number,
+  requiredBy: Date
+): Date {
+  const configuredDeadline = startedAt.getTime() + responseTimeoutMinutes * 60_000;
+  return new Date(Math.min(configuredDeadline, requiredBy.getTime()));
+}
 
 /**
  * Validate a state transition.

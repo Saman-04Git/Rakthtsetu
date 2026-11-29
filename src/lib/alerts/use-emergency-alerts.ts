@@ -33,7 +33,7 @@ export function useEmergencyAlerts(api: EmergencyAlertApi) {
 
       requestPending = true;
       try {
-        await store.load();
+        await store.loadAlerts();
       } finally {
         requestPending = false;
         if (!cancelled && refreshRequested) {
@@ -67,9 +67,6 @@ export function useEmergencyAlerts(api: EmergencyAlertApi) {
 
   return {
     ...state,
-    refresh: store.load,
-    refreshHistory: store.loadHistory,
     acknowledge: store.acknowledge,
-    retryAcknowledgement: store.retryAcknowledgement,
   };
 }

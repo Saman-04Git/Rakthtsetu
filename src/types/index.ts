@@ -176,6 +176,11 @@ export interface IMatch {
   isVerified: boolean;
   reasons: string[];
   status: MatchStatus;
+  responseAvailability?: {
+    state: 'OPEN' | 'RESERVED' | 'RESERVED_BY_OTHER' | 'RESOURCE_SELECTED' | 'RESPONSE_WINDOW_CLOSED' | 'REQUEST_EXPIRED' | 'REQUEST_CLOSED' | 'NOT_ACTIONABLE';
+    canRespond: boolean;
+    responseDeadline?: string;
+  };
   respondedAt?: Date;
   declineReason?: string;
   reservedQuantity?: number;

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   createEmergencyAlertClientStore,
   getEmergencyAlertDestination,
+  getActionableDonorCriticalAlerts,
   getEmergencyAlertCenterPresentation,
   groupEmergencyAlerts,
   reconcileEmergencyAlerts,
@@ -30,6 +31,7 @@ function alert(
     emergency: {
       requestDisplayId: `RS-${id}`,
       bloodGroup: 'A+',
+      component: 'PRBC',
       requiredUnits: 2,
       hospitalName: 'Synthetic Hospital',
       city: 'Test City',
@@ -63,6 +65,65 @@ test('client store receives and displays multiple server alerts', async () => {
   assert.equal(store.getSnapshot().alerts.length, 2);
   assert.equal(getEmergencyAlertCenterPresentation(store.getSnapshot()), 'content');
   assert.equal(groupEmergencyAlerts(store.getSnapshot().alerts).active.length, 2);
+});
+
+test('dashboard alert refresh does not request emergency history', async () => {
+  let historyRequests = 0;
+  const api: EmergencyAlertApi = {
+    list: async () => [alert('active')],
+    listHistory: async () => {
+      historyRequests += 1;
+      return [alert('resolved', 'RESOLVED')];
+    },
+    acknowledge: async (id) => alert(id, 'ACKNOWLEDGED'),
+  };
+  const store = createEmergencyAlertClientStore(api);
+
+  await store.loadAlerts();
+
+  assert.equal(historyRequests, 0);
+  assert.deepEqual(store.getSnapshot().alerts.map((entry) => entry.id), ['active']);
+});
+
+test('donor popup candidates are actionable, terminal-aware, dismissed and deduplicated', () => {
+  const actionable = { ...alert('actionable'), recipientRole: 'DONOR' as const };
+  const duplicate = { ...actionable };
+  const noLongerActionable = {
+    ...alert('reserved'),
+    recipientRole: 'DONOR' as const,
+  };
+  const cancelled = {
+    ...alert('cancelled', 'ACTIVE', 'CANCELLED'),
+    recipientRole: 'DONOR' as const,
+  };
+  const expired = {
+    ...alert('expired', 'ACTIVE', 'EXPIRED'),
+    recipientRole: 'DONOR' as const,
+  };
+  const fulfilled = {
+    ...alert('fulfilled', 'ACTIVE', 'FULFILLED'),
+    recipientRole: 'DONOR' as const,
+  };
+
+  const candidates = getActionableDonorCriticalAlerts(
+    [actionable, duplicate, noLongerActionable, cancelled, expired, fulfilled],
+    [
+      'emergency-actionable',
+      'emergency-cancelled',
+      'emergency-expired',
+      'emergency-fulfilled',
+    ]
+  );
+
+  assert.deepEqual(candidates.map((entry) => entry.id), ['actionable']);
+  assert.deepEqual(
+    getActionableDonorCriticalAlerts(
+      [actionable],
+      ['emergency-actionable'],
+      ['actionable']
+    ),
+    []
+  );
 });
 
 test('refresh adds newly delivered alerts without discarding existing alerts', async () => {

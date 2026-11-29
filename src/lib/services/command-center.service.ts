@@ -91,12 +91,13 @@ export async function getCommandCenterData(user: CommandCenterUser, filters: Com
   const ids = requestIds.map((request) => request._id);
   const matchQuery: Record<string, unknown> = { emergencyRequestId: { $in: ids } };
 
-  const [matches, activity, inventorySummary, verifiedBanks, verifiedDonors, verifiedHospitals, verificationQueue] = await Promise.all([
+  const [matches, reservationIds, activeReservationRequestIds, inventorySummary, verifiedBanks, verifiedDonors, verifiedHospitals, verificationQueue] = await Promise.all([
     Match.find(matchQuery).select('emergencyRequestId resourceType status respondedAt notifiedAt resourceUserId createdAt').lean(),
-    AuditLog.find({ entityType: 'EmergencyRequest', entityId: { $in: ids } })
-      .sort({ createdAt: -1 })
-      .limit(30)
-      .lean(),
+    Reservation.distinct('_id', { emergencyRequestId: { $in: ids } }),
+    Reservation.distinct('emergencyRequestId', {
+      emergencyRequestId: { $in: ids },
+      status: 'ACTIVE',
+    }),
     Inventory.aggregate([
       { $match: { availableUnits: { $gt: 0 }, operationallyUnavailable: { $ne: true }, status: { $ne: 'UNAVAILABLE' } } },
       { $group: { _id: null, availableUnits: { $sum: '$availableUnits' }, reservedUnits: { $sum: '$reservedUnits' }, records: { $sum: 1 } } },
@@ -119,6 +120,18 @@ export async function getCommandCenterData(user: CommandCenterUser, filters: Com
     Hospital.countDocuments({}),
     User.countDocuments({ verificationStatus: 'PENDING' }),
   ]);
+  const matchIds = matches.map((match) => match._id);
+  const activity = await AuditLog.find({
+    $or: [
+      { entityType: { $in: ['EmergencyRequest', 'EMERGENCY_REQUEST'] }, entityId: { $in: ids } },
+      { entityType: 'MATCH', entityId: { $in: matchIds } },
+      { entityType: 'Reservation', entityId: { $in: reservationIds } },
+    ],
+  })
+    .sort({ createdAt: -1 })
+    .limit(30)
+    .lean();
+  const requestsWithActiveReservations = new Set(activeReservationRequestIds.map((id) => id.toString()));
 
   const matchByRequest = new Map<string, typeof matches>();
   for (const match of matches) {
@@ -194,13 +207,17 @@ export async function getCommandCenterData(user: CommandCenterUser, filters: Com
       type: 'HOSPITAL',
       activeRequests: analyticsRequests.filter((request) => ACTIVE_STATUSES.includes(request.status as never)).length,
       criticalRequests: analyticsRequests.filter((request) => request.status !== 'FULFILLED').length,
-      pendingMatches: matches.filter((match) => ['PENDING', 'NOTIFIED'].includes(match.status)).length,
+      pendingMatches: matches.filter((match) =>
+        ['PENDING', 'NOTIFIED'].includes(match.status) &&
+        !requestsWithActiveReservations.has(asId(match.emergencyRequestId))
+      ).length,
       acceptedMatches: matches.filter((match) => ['ACCEPTED', 'RESERVED'].includes(match.status)).length,
       fulfilledRequests: analyticsRequests.filter((request) => request.status === 'FULFILLED').length,
       recentEmergencies: requests.slice(0, 8),
     };
   } else if (canViewRoleDashboard(user.role, 'BLOOD_BANK') && user.role === 'BLOOD_BANK') {
     const bank = await BloodBank.findOne({ userId: user.userId }).select('_id name operationalStatus').lean();
+    const bankMatches = matches.filter((match) => asId(match.resourceUserId) === user.userId);
     const [inventory, recentNotifications, bankActivity, activeReservations] = await Promise.all([
       bank ? Inventory.aggregate([{ $match: { bloodBankId: bank._id } }, { $group: { _id: null, availableUnits: { $sum: '$availableUnits' }, reservedUnits: { $sum: '$reservedUnits' } } }]) : [],
       Notification.find({ userId: user.userId }).select('title message severity createdAt isRead').sort({ createdAt: -1 }).limit(8).lean(),
@@ -212,9 +229,12 @@ export async function getCommandCenterData(user: CommandCenterUser, filters: Com
       bank,
       inventory: inventory[0] || { availableUnits: 0, reservedUnits: 0 },
       incomingRequests: requests.slice(0, 8),
-      pendingResponses: matches.filter((match) => ['PENDING', 'NOTIFIED'].includes(match.status)).length,
-      acceptedRequests: matches.filter((match) => ['ACCEPTED', 'RESERVED'].includes(match.status)).length,
-      fulfillmentHistory: matches.filter((match) => match.status === 'FULFILLED').length,
+      pendingResponses: bankMatches.filter((match) =>
+        ['PENDING', 'NOTIFIED'].includes(match.status) &&
+        !requestsWithActiveReservations.has(asId(match.emergencyRequestId))
+      ).length,
+      acceptedRequests: bankMatches.filter((match) => ['ACCEPTED', 'RESERVED'].includes(match.status)).length,
+      fulfillmentHistory: bankMatches.filter((match) => match.status === 'FULFILLED').length,
       activeReservations,
       recentNotifications,
       activity: bankActivity,

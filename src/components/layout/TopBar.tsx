@@ -18,6 +18,7 @@ export default function TopBar() {
   const { user } = useAuth();
   const router = useRouter();
   const [unreadCount, setUnreadCount] = useState(0);
+  const [notificationLoadError, setNotificationLoadError] = useState(false);
   const [currentTime, setCurrentTime] = useState(new Date());
 
   // Search state
@@ -36,17 +37,18 @@ export default function TopBar() {
   useEffect(() => {
     const fetchUnread = async () => {
       try {
-        const res = await fetch('/api/notifications/unread-count');
-        if (res.ok) {
-          const data = await res.json();
-          setUnreadCount(data.data?.count || 0);
-        }
+        const res = await fetch('/api/notifications/unread-count', { cache: 'no-store' });
+        if (!res.ok) throw new Error('Unable to refresh notification count');
+        const data = await res.json();
+        if (!data.success) throw new Error(data.message || 'Unable to refresh notification count');
+        setUnreadCount(data.data?.count || 0);
+        setNotificationLoadError(false);
       } catch {
-        // Silently fail
+        setNotificationLoadError(true);
       }
     };
     fetchUnread();
-    const interval = setInterval(fetchUnread, 15000);
+    const interval = setInterval(fetchUnread, 5000);
     return () => clearInterval(interval);
   }, []);
 
@@ -250,10 +252,18 @@ export default function TopBar() {
         <Link
           href="/notifications"
           id="topbar-notifications-link"
-          aria-label={unreadCount ? `${unreadCount} unread notifications` : 'Notifications'}
+          aria-label={notificationLoadError
+            ? 'Notification count unavailable. Open notifications to retry.'
+            : unreadCount
+              ? `${unreadCount} unread notifications`
+              : 'Notifications'}
+          title={notificationLoadError ? 'Notification count unavailable' : undefined}
           className="focus-control relative rounded-md p-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         >
           <Bell className="w-4 h-4" />
+          {notificationLoadError && (
+            <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-destructive" />
+          )}
           {unreadCount > 0 && (
             <Badge
               variant="destructive"

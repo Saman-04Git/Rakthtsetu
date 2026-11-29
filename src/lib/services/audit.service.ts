@@ -1,5 +1,7 @@
 import { connectToDatabase } from '@/lib/db/mongodb';
 import { AuditLog } from '@/models/AuditLog';
+import { Match } from '@/models/Match';
+import { Reservation } from '@/models/Reservation';
 import type { ClientSession } from 'mongoose';
 
 export async function createAuditLog(data: {
@@ -74,7 +76,21 @@ export async function getAuditLogs(filters?: {
 export async function getEntityTimeline(entityType: string, entityId: string) {
   await connectToDatabase();
 
-  const logs = await AuditLog.find({ entityType, entityId })
+  if (entityType !== 'EmergencyRequest') {
+    return AuditLog.find({ entityType, entityId }).sort({ createdAt: 1 });
+  }
+
+  const [matchIds, reservationIds] = await Promise.all([
+    Match.distinct('_id', { emergencyRequestId: entityId }),
+    Reservation.distinct('_id', { emergencyRequestId: entityId }),
+  ]);
+  const logs = await AuditLog.find({
+    $or: [
+      { entityType: { $in: ['EmergencyRequest', 'EMERGENCY_REQUEST'] }, entityId },
+      { entityType: 'MATCH', entityId: { $in: matchIds } },
+      { entityType: 'Reservation', entityId: { $in: reservationIds } },
+    ],
+  })
     .sort({ createdAt: 1 }); // chronological
 
   return logs;

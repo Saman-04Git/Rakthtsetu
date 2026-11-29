@@ -42,7 +42,7 @@ export default function EmergenciesListPage() {
       if (bloodGroup !== 'ALL') params.append('bloodGroup', bloodGroup);
       if (component !== 'ALL') params.append('component', component);
 
-      const res = await fetch(`/api/emergencies?${params.toString()}`);
+      const res = await fetch(`/api/emergencies?${params.toString()}`, { cache: 'no-store' });
       const data = await res.json();
 
       if (!res.ok || !data.success) {
@@ -62,7 +62,7 @@ export default function EmergenciesListPage() {
 
   useEffect(() => {
     fetchRequests();
-    const interval = setInterval(fetchRequests, 15000);
+    const interval = setInterval(fetchRequests, 5000);
     return () => clearInterval(interval);
   }, [fetchRequests]);
 

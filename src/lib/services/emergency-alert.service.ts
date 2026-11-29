@@ -340,7 +340,10 @@ async function resolveExpiredEmergencyAlerts(emergencyId?: string): Promise<void
   );
 }
 
-function serializeEmergencyAlert(alert: InstanceType<typeof EmergencyAlert>): EmergencyAlertItem {
+function serializeEmergencyAlert(
+  alert: InstanceType<typeof EmergencyAlert>,
+  component: EmergencyAlertItem['emergency']['component']
+): EmergencyAlertItem {
   return {
     id: alert._id.toString(),
     eventId: alert.eventId,
@@ -358,12 +361,34 @@ function serializeEmergencyAlert(alert: InstanceType<typeof EmergencyAlert>): Em
     emergency: {
       requestDisplayId: alert.emergency.requestDisplayId,
       bloodGroup: alert.emergency.bloodGroup,
+      component,
       requiredUnits: alert.emergency.requiredUnits,
       hospitalName: alert.emergency.hospitalName,
       city: alert.emergency.city,
       status: alert.emergency.status,
     },
   };
+}
+
+async function serializeEmergencyAlerts(
+  alerts: InstanceType<typeof EmergencyAlert>[]
+): Promise<EmergencyAlertItem[]> {
+  if (alerts.length === 0) return [];
+
+  const emergencies = await EmergencyRequest.find({
+    _id: { $in: alerts.map((alert) => alert.emergencyId) },
+  })
+    .select('_id component')
+    .lean();
+  const componentsByEmergencyId = new Map(
+    emergencies.map((emergency) => [emergency._id.toString(), emergency.component])
+  );
+
+  return alerts.map((alert) => {
+    const component = componentsByEmergencyId.get(alert.emergencyId.toString());
+    if (!component) throw new Error('Emergency component is unavailable for an alert.');
+    return serializeEmergencyAlert(alert, component);
+  });
 }
 
 export async function listActiveEmergencyAlerts(userId: string): Promise<EmergencyAlertItem[]> {
@@ -375,7 +400,7 @@ export async function listActiveEmergencyAlerts(userId: string): Promise<Emergen
   })
     .sort({ priority: -1, createdAt: -1 })
     .limit(100);
-  return alerts.map(serializeEmergencyAlert);
+  return serializeEmergencyAlerts(alerts);
 }
 
 export async function listResolvedEmergencyAlerts(userId: string): Promise<EmergencyAlertItem[]> {
@@ -386,7 +411,7 @@ export async function listResolvedEmergencyAlerts(userId: string): Promise<Emerg
   })
     .sort({ resolvedAt: -1, createdAt: -1 })
     .limit(100);
-  return alerts.map(serializeEmergencyAlert);
+  return serializeEmergencyAlerts(alerts);
 }
 
 export async function acknowledgeEmergencyAlert(
@@ -400,14 +425,14 @@ export async function acknowledgeEmergencyAlert(
     { $set: { status: 'ACKNOWLEDGED', acknowledgedAt: new Date() } },
     { returnDocument: 'after' }
   );
-  if (alert) return serializeEmergencyAlert(alert);
+  if (alert) return (await serializeEmergencyAlerts([alert]))[0] ?? null;
 
   const existing = await EmergencyAlert.findOne({
     _id: alertId,
     recipientUserId: userId,
     status: 'ACKNOWLEDGED',
   });
-  return existing ? serializeEmergencyAlert(existing) : null;
+  return existing ? (await serializeEmergencyAlerts([existing]))[0] ?? null : null;
 }
 
 async function isRecipientEligible(
@@ -591,7 +616,8 @@ async function deliverClaimedOutbox(
 
 export async function processEmergencyAlertOutboxBatch(
   batchSize = 25,
-  emergencyId?: string
+  emergencyId?: string,
+  recipientUserId?: string
 ): Promise<{ claimed: number; delivered: number; retried: number; suppressed: number }> {
   await connectToDatabase();
   await resolveExpiredEmergencyAlerts(emergencyId);
@@ -604,6 +630,7 @@ export async function processEmergencyAlertOutboxBatch(
     const claimed = await EmergencyAlertOutbox.findOneAndUpdate(
       {
         ...(emergencyId ? { emergencyId } : {}),
+        ...(recipientUserId ? { recipientUserId } : {}),
         $or: [
           { status: { $in: ['PENDING', 'RETRY'] }, availableAt: { $lte: now } },
           { status: 'PROCESSING', leaseUntil: { $lte: now } },

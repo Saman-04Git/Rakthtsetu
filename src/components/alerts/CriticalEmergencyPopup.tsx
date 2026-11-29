@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { COMPONENT_LABELS } from '@/lib/engine/compatibility';
 import { cn } from '@/lib/utils';
 import { getEmergencyAlertDestination } from '@/lib/alerts/client-state';
 import type { EmergencyAlertItem } from '@/lib/alerts/types';
@@ -84,9 +85,18 @@ export function CriticalEmergencyPopup({
           <div className="flex items-center gap-3 rounded-lg border bg-card p-3">
             <Droplets aria-hidden="true" className="h-5 w-5 text-red-700" />
             <div>
-              <p className="text-xs text-muted-foreground">Blood group and required units</p>
+              <p className="text-xs text-muted-foreground">Blood group</p>
               <p className="font-semibold">
-                {alert.emergency.bloodGroup} · {alert.emergency.requiredUnits} units
+                {alert.emergency.bloodGroup}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 rounded-lg border bg-card p-3">
+            <Droplets aria-hidden="true" className="h-5 w-5 text-red-700" />
+            <div>
+              <p className="text-xs text-muted-foreground">Component and required units</p>
+              <p className="font-semibold">
+                {COMPONENT_LABELS[alert.emergency.component]} · {alert.emergency.requiredUnits} units
               </p>
             </div>
           </div>
@@ -100,7 +110,7 @@ export function CriticalEmergencyPopup({
           <div className="flex items-center gap-3 rounded-lg border bg-card p-3">
             <MapPin aria-hidden="true" className="h-5 w-5 text-red-700" />
             <div>
-              <p className="text-xs text-muted-foreground">General location</p>
+              <p className="text-xs text-muted-foreground">Location</p>
               <p className="font-semibold">{alert.emergency.city}</p>
             </div>
           </div>
@@ -123,10 +133,14 @@ export function CriticalEmergencyPopup({
             Minimize
           </Button>
           <Link
-            href={getEmergencyAlertDestination(alert)}
+            href={
+              alert.recipientRole === 'DONOR'
+                ? '/donor#emergency-requests'
+                : getEmergencyAlertDestination(alert)
+            }
             className={cn(buttonVariants({ variant: 'secondary' }), 'w-full sm:w-auto')}
           >
-            {alert.recipientRole === 'DONOR' ? 'Open donor dashboard' : 'View emergency'}
+            {alert.recipientRole === 'DONOR' ? 'View Details' : 'View emergency'}
           </Link>
           <Button
             type="button"

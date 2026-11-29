@@ -127,6 +127,30 @@ export function groupEmergencyAlerts(alerts: EmergencyAlertItem[]) {
   return { active, acknowledged, resolved, history };
 }
 
+export function getActionableDonorCriticalAlerts(
+  alerts: EmergencyAlertItem[],
+  actionableEmergencyIds: Iterable<string>,
+  dismissedAlertIds: Iterable<string> = []
+): EmergencyAlertItem[] {
+  const actionableIds = new Set(actionableEmergencyIds);
+  const dismissedIds = new Set(dismissedAlertIds);
+  const seenAlertIds = new Set<string>();
+
+  return groupEmergencyAlerts(alerts).active.filter((alert) => {
+    if (
+      alert.recipientRole !== 'DONOR' ||
+      !actionableIds.has(alert.emergencyId) ||
+      dismissedIds.has(alert.id) ||
+      seenAlertIds.has(alert.id)
+    ) {
+      return false;
+    }
+
+    seenAlertIds.add(alert.id);
+    return true;
+  });
+}
+
 export function getEmergencyAlertDestination(alert: EmergencyAlertItem): string {
   if (alert.recipientRole === 'DONOR') return '/donor';
   return `/emergencies/${encodeURIComponent(alert.emergencyId)}`;
@@ -282,6 +306,7 @@ export function createEmergencyAlertClientStore(api: EmergencyAlertApi) {
         listeners.delete(listener);
       };
     },
+    loadAlerts,
     load,
     loadHistory,
     setOffline,

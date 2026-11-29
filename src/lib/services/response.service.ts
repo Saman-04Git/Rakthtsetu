@@ -9,7 +9,11 @@ import { createNotification } from './notification.service';
 import { createAuditLog } from './audit.service';
 import { runMatchingEngine } from './matching.service';
 import { updateEmergencyStatus } from './emergency.service';
-import { isValidTransition, RequestStatus } from '@/lib/engine/compatibility';
+import {
+  calculateResponseDeadline,
+  isValidTransition,
+  RequestStatus,
+} from '@/lib/engine/compatibility';
 import { releaseUnselectedReservations } from './reservation.service';
 import { enqueueEmergencyAlertEvent } from './emergency-alert.service';
 
@@ -190,6 +194,9 @@ export async function escalateTimedOutRequest(requestId: string, userId: string,
   if (!isAdmin && request.createdBy.toString() !== userId) {
     throw new Error('You do not have access to this request');
   }
+  if (await Reservation.exists({ emergencyRequestId: request._id, status: 'ACTIVE' })) {
+    throw new Error('Cannot escalate while a resource has an active reservation');
+  }
   if (!force && (!request.responseDeadline || request.responseDeadline > new Date())) {
     throw new Error('Response timeout has not elapsed');
   }
@@ -225,8 +232,10 @@ export async function escalateTimedOutRequest(requestId: string, userId: string,
         current.searchRadiusKm = newRadius;
         current.escalationLevel = level;
         current.status = 'ESCALATED';
-        current.responseDeadline = new Date(
-          Date.now() + (current.responseTimeoutMinutes * Math.pow(2, level)) * 60 * 1000
+        current.responseDeadline = calculateResponseDeadline(
+          new Date(),
+          current.responseTimeoutMinutes * Math.pow(2, level),
+          current.requiredBy
         );
         await current.save({ session });
         request = current;
@@ -254,8 +263,10 @@ export async function escalateTimedOutRequest(requestId: string, userId: string,
     request.searchRadiusKm = newRadius;
     request.escalationLevel = level;
     request.status = 'ESCALATED';
-    request.responseDeadline = new Date(
-      Date.now() + (request.responseTimeoutMinutes * Math.pow(2, level)) * 60 * 1000
+    request.responseDeadline = calculateResponseDeadline(
+      new Date(),
+      request.responseTimeoutMinutes * Math.pow(2, level),
+      request.requiredBy
     );
     await request.save();
   }

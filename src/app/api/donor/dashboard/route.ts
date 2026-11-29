@@ -7,7 +7,10 @@ import { EmergencyRequest } from '@/models/EmergencyRequest';
 import { Match } from '@/models/Match';
 import { Notification } from '@/models/Notification';
 import { User } from '@/models/User';
-import { backfillEligibleDonorMatchNotifications } from '@/lib/services/matching.service';
+import {
+  addMatchResponseAvailability,
+  backfillEligibleDonorMatchNotifications,
+} from '@/lib/services/matching.service';
 
 export const GET = withAuth(async (req: NextRequest, context) => {
   try {
@@ -20,10 +23,10 @@ export const GET = withAuth(async (req: NextRequest, context) => {
       type: 'Point' as const,
       coordinates: [Number(donor.location.coordinates[0]), Number(donor.location.coordinates[1])] as [number, number],
     };
-    const [user, matches, notifications, nearbyBanks] = await Promise.all([
+    const [user, rawMatches, notifications, nearbyBanks] = await Promise.all([
       User.findById(context.user.userId).select('name email phone verificationStatus profileId').lean(),
       Match.find({ resourceUserId: context.user.userId })
-        .populate('emergencyRequestId', 'requestId bloodGroup component quantity severity status requiredBy city createdAt')
+        .populate('emergencyRequestId', 'requestId bloodGroup component quantity severity status requiredBy responseDeadline city createdAt')
         .sort({ updatedAt: -1 })
         .limit(20)
         .lean(),
@@ -42,6 +45,7 @@ export const GET = withAuth(async (req: NextRequest, context) => {
         { $limit: 8 },
       ]),
     ]);
+    const matches = await addMatchResponseAvailability(rawMatches);
 
     const requestIds = matches.map((match) => match.emergencyRequestId).filter(Boolean);
     const relevantRequests = await EmergencyRequest.find({ _id: { $in: requestIds } })

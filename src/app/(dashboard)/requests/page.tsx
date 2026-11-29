@@ -48,6 +48,11 @@ interface MatchEntry {
   createdAt: string;
   respondedAt?: string;
   declineReason?: string;
+  responseAvailability?: {
+    state: 'OPEN' | 'RESERVED' | 'RESERVED_BY_OTHER' | 'RESOURCE_SELECTED' | 'RESPONSE_WINDOW_CLOSED' | 'REQUEST_EXPIRED' | 'REQUEST_CLOSED' | 'NOT_ACTIONABLE';
+    canRespond: boolean;
+    responseDeadline?: string;
+  };
 }
 
 const SEVERITY_COLORS: Record<string, string> = {
@@ -65,6 +70,14 @@ const STATUS_BADGE: Record<string, string> = {
   FULFILLED: 'bg-emerald-100 border-emerald-300 text-emerald-800',
   CANCELLED: 'bg-muted border-border text-muted-foreground',
   EXPIRED:   'bg-red-50 border-red-200 text-red-600',
+};
+
+const RESPONSE_STATE_MESSAGE: Record<string, string> = {
+  RESERVED_BY_OTHER: 'Another resource has reserved this request; awaiting hospital selection.',
+  RESOURCE_SELECTED: 'The hospital selected another resource.',
+  RESPONSE_WINDOW_CLOSED: 'The response window has ended. The hospital must escalate before responses reopen.',
+  REQUEST_EXPIRED: 'This emergency request has expired.',
+  REQUEST_CLOSED: 'This emergency request is no longer active.',
 };
 
 export default function BloodBankRequestsPage() {
@@ -91,7 +104,7 @@ export default function BloodBankRequestsPage() {
       }
       params.set('limit', '50');
       params.set('page', String(page));
-      const res = await fetch(`/api/matches?${params}`);
+      const res = await fetch(`/api/matches?${params}`, { cache: 'no-store' });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || 'Failed to fetch requests');
       setMatches(data.data || []);
@@ -106,7 +119,7 @@ export default function BloodBankRequestsPage() {
 
   useEffect(() => {
     void fetchMatches();
-    const interval = setInterval(() => void fetchMatches(), 15000);
+    const interval = setInterval(() => void fetchMatches(), 5000);
     return () => clearInterval(interval);
   }, [fetchMatches]);
 
@@ -140,7 +153,7 @@ export default function BloodBankRequestsPage() {
   };
 
   const actionableCount = matches.filter(
-    (m) => m.status === 'NOTIFIED' || m.status === 'PENDING'
+    (m) => m.responseAvailability?.canRespond
   ).length;
 
   return (
@@ -217,7 +230,7 @@ export default function BloodBankRequestsPage() {
           <p className="text-xs text-muted-foreground">{totalMatches} matching requests</p>
           {matches.map((match) => {
             const emergency = getEmergency(match);
-            const isActionable = match.status === 'NOTIFIED' || match.status === 'PENDING';
+            const isActionable = match.responseAvailability?.canRespond === true;
             const isActing = actionId === match._id;
             const severity = emergency?.severity || 'NORMAL';
 
@@ -281,6 +294,12 @@ export default function BloodBankRequestsPage() {
                         <Clock className="w-3 h-3" />
                         Required by: {new Date(emergency.requiredBy).toLocaleString()}
                       </div>
+                      {match.responseAvailability?.responseDeadline && (
+                        <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                          <Clock className="w-3 h-3" />
+                          Respond by: {new Date(match.responseAvailability.responseDeadline).toLocaleString()}
+                        </div>
+                      )}
                       {emergency.contactPerson && (
                         <div className="flex items-center gap-1 text-xs text-muted-foreground">
                           <Phone className="w-3 h-3" />
@@ -316,6 +335,12 @@ export default function BloodBankRequestsPage() {
                       );
                     })()}
                   </div>
+
+                  {!isActionable && match.responseAvailability && RESPONSE_STATE_MESSAGE[match.responseAvailability.state] && (
+                    <p className="mb-3 text-xs text-muted-foreground">
+                      {RESPONSE_STATE_MESSAGE[match.responseAvailability.state]}
+                    </p>
+                  )}
 
                   {/* Decline reason input */}
                   {showDeclineFor === match._id && (

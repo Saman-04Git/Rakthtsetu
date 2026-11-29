@@ -43,8 +43,17 @@ export default function EmergencyDetailPage() {
   const [loading, setLoading] = useState(true);
   const [selectionPending, setSelectionPending] = useState(false);
   const [receiptPending, setReceiptPending] = useState(false);
+  const [escalationPending, setEscalationPending] = useState(false);
+  const [nowMs, setNowMs] = useState(0);
   const [workflowError, setWorkflowError] = useState<string | null>(null);
   const [pollingGuard] = useState(() => new EmergencyPollingGuard(id));
+
+  useEffect(() => {
+    const updateTime = () => setNowMs(Date.now());
+    updateTime();
+    const interval = setInterval(updateTime, EMERGENCY_POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, []);
 
   const fetchEmergency = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -141,19 +150,41 @@ export default function EmergencyDetailPage() {
   };
 
   const handleMatchAction = async (matchId: string, action: 'accept' | 'decline') => {
+    setWorkflowError(null);
     try {
       const res = await fetch(`/api/matches/${matchId}/respond`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ accept: action === 'accept' }),
       });
+      const data = await res.json();
       if (!res.ok) {
-        const data = await res.json();
-        console.error(`Failed to ${action} match:`, data.message);
+        throw new Error(data.message || `Unable to ${action} this match.`);
       }
-      await fetchMatches();
+      await Promise.all([fetchEmergency(), fetchMatches(), fetchTimeline()]);
     } catch (error) {
-      console.error(`Failed to ${action} match:`, error);
+      setWorkflowError(error instanceof Error ? error.message : `Unable to ${action} this match.`);
+    }
+  };
+
+  const handleEscalateTimeout = async () => {
+    setEscalationPending(true);
+    setWorkflowError(null);
+    try {
+      const response = await fetch(`/api/emergencies/${id}/escalate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const payload = await response.json();
+      if (!response.ok || !payload.success) {
+        throw new Error(payload.message || 'Unable to escalate this request.');
+      }
+      await Promise.all([fetchEmergency(), fetchMatches(), fetchTimeline()]);
+    } catch (error) {
+      setWorkflowError(error instanceof Error ? error.message : 'Unable to escalate this request.');
+    } finally {
+      setEscalationPending(false);
     }
   };
 
@@ -198,6 +229,7 @@ export default function EmergencyDetailPage() {
   const severityConfig = SEVERITY_CONFIG[emergency.severity];
   const emergencyLocation = getValidGeoLocation(emergency.location);
   const selectedMatch = matches.find((match) => match._id === emergency.selectedMatchId);
+  const hasActiveReservation = matches.some((match) => match.status === 'RESERVED');
   const canSelectResource =
     (user?.role === 'HOSPITAL' || user?.role === 'ADMIN') &&
     !emergency.selectedMatchId &&
@@ -209,6 +241,13 @@ export default function EmergencyDetailPage() {
   
   const canRunMatching = (user?.role === 'HOSPITAL' || user?.role === 'ADMIN') && 
     (emergency.status === 'CREATED' || emergency.status === 'MATCHING' || emergency.status === 'RESOURCES_NOTIFIED' || emergency.status === 'ESCALATED');
+  const canEscalateTimeout =
+    (user?.role === 'HOSPITAL' || user?.role === 'ADMIN') &&
+    ['RESOURCES_NOTIFIED', 'RESPONSES_RECEIVED', 'ESCALATED'].includes(emergency.status) &&
+    !!emergency.responseDeadline &&
+    new Date(emergency.responseDeadline).getTime() <= nowMs &&
+    new Date(emergency.requiredBy).getTime() > nowMs &&
+    !hasActiveReservation;
 
   const getScoreColor = (score: number) => {
     if (score >= 80) return 'text-emerald-500';
@@ -297,6 +336,12 @@ export default function EmergencyDetailPage() {
                   <p className="text-sm text-muted-foreground flex items-center gap-1.5"><Clock className="w-4 h-4"/> Required By</p>
                   <p className="font-medium mt-1">{formatTime(emergency.requiredBy)} {formatDate(emergency.requiredBy)}</p>
                 </div>
+                {emergency.responseDeadline && (
+                  <div>
+                    <p className="text-sm text-muted-foreground flex items-center gap-1.5"><Clock className="w-4 h-4"/> Response Window</p>
+                    <p className="font-medium mt-1">{formatTime(emergency.responseDeadline)} {formatDate(emergency.responseDeadline)}</p>
+                  </div>
+                )}
                 <div>
                   <p className="text-sm text-muted-foreground flex items-center gap-1.5"><AlertTriangle className="w-4 h-4"/> Severity</p>
                   <p className="font-medium mt-1">{severityConfig.label}</p>
@@ -326,6 +371,16 @@ export default function EmergencyDetailPage() {
                 <Button className="w-full bg-primary hover:bg-primary/90 text-white" onClick={handleRunMatching}>
                   <Play className="w-4 h-4 mr-2" />
                   Run Matching Engine
+                </Button>
+              )}
+              {canEscalateTimeout && (
+                <Button
+                  className="w-full"
+                  variant="outline"
+                  disabled={escalationPending}
+                  onClick={handleEscalateTimeout}
+                >
+                  {escalationPending ? 'Escalating response window...' : 'Escalate timed-out response window'}
                 </Button>
               )}
               <div className="flex gap-3 w-full">
@@ -420,7 +475,7 @@ export default function EmergencyDetailPage() {
                               {match.status}
                             </Badge>
 
-                            {user?.role && ['BLOOD_BANK', 'DONOR'].includes(user.role) && match.resourceUserId === user._id && ['NOTIFIED', 'PENDING'].includes(match.status) && (
+                            {user?.role && ['BLOOD_BANK', 'DONOR'].includes(user.role) && match.resourceUserId === user._id && match.responseAvailability?.canRespond && (
                               <div className="flex gap-2">
                                 <Button size="sm" variant="outline" className="h-7 text-xs border-border hover:bg-accent" onClick={() => handleMatchAction(match._id, 'decline')}>
                                   Decline
@@ -429,6 +484,17 @@ export default function EmergencyDetailPage() {
                                   Accept
                                 </Button>
                               </div>
+                            )}
+                            {user?.role && ['BLOOD_BANK', 'DONOR'].includes(user.role) && match.resourceUserId === user._id && ['RESERVED_BY_OTHER', 'RESOURCE_SELECTED', 'RESPONSE_WINDOW_CLOSED', 'REQUEST_EXPIRED', 'REQUEST_CLOSED'].includes(match.responseAvailability?.state || '') && (
+                              <span className="text-xs text-muted-foreground">
+                                {match.responseAvailability?.state === 'RESERVED_BY_OTHER'
+                                  ? 'Reserved by another resource'
+                                  : match.responseAvailability?.state === 'RESOURCE_SELECTED'
+                                    ? 'Another resource was selected'
+                                    : match.responseAvailability?.state === 'RESPONSE_WINDOW_CLOSED'
+                                      ? 'Response window closed'
+                                      : 'Request is no longer active'}
+                              </span>
                             )}
                             {emergency.selectedMatchId === match._id && (
                               <Badge variant="default" className="bg-emerald-600">SELECTED</Badge>

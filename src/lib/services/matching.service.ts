@@ -5,7 +5,14 @@ import { Match } from '@/models/Match';
 import { BloodBank } from '@/models/BloodBank';
 import { Donor } from '@/models/Donor';
 import { User } from '@/models/User';
-import { ACTIVE_STATUSES, getCompatibleDonorGroups, getCompatibilityLevel, ComponentType, BloodGroup } from '@/lib/engine/compatibility';
+import {
+  ACTIVE_STATUSES,
+  calculateResponseDeadline,
+  getCompatibleDonorGroups,
+  getCompatibilityLevel,
+  ComponentType,
+  BloodGroup,
+} from '@/lib/engine/compatibility';
 import { rankResources } from '@/lib/engine/matching-policy';
 import { createMatchNotification, createNotification } from '@/lib/services/notification.service';
 import {
@@ -27,6 +34,109 @@ function isRequestActiveAndUnexpired(request: InstanceType<typeof EmergencyReque
 function isRequestOpenForResponses(request: InstanceType<typeof EmergencyRequest>, now = new Date()) {
   return isRequestActiveAndUnexpired(request, now) &&
     (!request.responseDeadline || request.responseDeadline > now);
+}
+
+function assertResponseWindowOpen(request: InstanceType<typeof EmergencyRequest>, now = new Date()) {
+  if (isRequestOpenForResponses(request, now)) return;
+  if (
+    ACTIVE_STATUSES.includes(request.status) &&
+    request.requiredBy > now &&
+    request.responseDeadline &&
+    request.responseDeadline <= now
+  ) {
+    throw new Error('The response window has expired. Ask the hospital to escalate this request before responding.');
+  }
+  throw new Error('Emergency request is no longer active or has expired');
+}
+
+export type MatchResponseAvailabilityState =
+  | 'OPEN'
+  | 'RESERVED'
+  | 'RESERVED_BY_OTHER'
+  | 'RESOURCE_SELECTED'
+  | 'RESPONSE_WINDOW_CLOSED'
+  | 'REQUEST_EXPIRED'
+  | 'REQUEST_CLOSED'
+  | 'NOT_ACTIONABLE';
+
+export interface MatchResponseAvailability {
+  state: MatchResponseAvailabilityState;
+  canRespond: boolean;
+  responseDeadline?: string;
+}
+
+function referenceId(value: unknown): string {
+  if (value && typeof value === 'object' && '_id' in value) {
+    return String((value as { _id: unknown })._id);
+  }
+  return String(value);
+}
+
+export async function addMatchResponseAvailability<
+  T extends { _id: unknown; status: string; emergencyRequestId: unknown }
+>(matches: T[]) {
+  if (matches.length === 0) {
+    return matches.map((match) => ({
+      ...match,
+      responseAvailability: { state: 'NOT_ACTIONABLE' as const, canRespond: false },
+    }));
+  }
+
+  const requestIds = [...new Set(matches.map((match) => referenceId(match.emergencyRequestId)))];
+  const [requests, reservations] = await Promise.all([
+    EmergencyRequest.find({ _id: { $in: requestIds } })
+      .select('_id status requiredBy responseDeadline selectedMatchId')
+      .lean(),
+    Reservation.find({ emergencyRequestId: { $in: requestIds }, status: 'ACTIVE' })
+      .select('emergencyRequestId matchId')
+      .lean(),
+  ]);
+  const requestsById = new Map(requests.map((request) => [request._id.toString(), request]));
+  const reservationsByRequest = new Map<string, typeof reservations>();
+  for (const reservation of reservations) {
+    const requestId = reservation.emergencyRequestId.toString();
+    const current = reservationsByRequest.get(requestId) || [];
+    current.push(reservation);
+    reservationsByRequest.set(requestId, current);
+  }
+  const now = new Date();
+
+  return matches.map((match) => {
+    const matchId = referenceId(match._id);
+    const requestId = referenceId(match.emergencyRequestId);
+    const request = requestsById.get(requestId);
+    const activeReservations = reservationsByRequest.get(requestId) || [];
+    const hasPendingResponse = match.status === 'PENDING' || match.status === 'NOTIFIED';
+    let state: MatchResponseAvailabilityState = 'NOT_ACTIONABLE';
+
+    if (hasPendingResponse && request) {
+      const activeReservation = activeReservations[0];
+      if (activeReservation) {
+        state = activeReservation.matchId.toString() === matchId ? 'RESERVED' : 'RESERVED_BY_OTHER';
+      } else if (request.selectedMatchId && request.selectedMatchId.toString() !== matchId) {
+        state = 'RESOURCE_SELECTED';
+      } else if (!ACTIVE_STATUSES.includes(request.status) || request.requiredBy <= now) {
+        state = request.status === 'EXPIRED' || request.requiredBy <= now
+          ? 'REQUEST_EXPIRED'
+          : 'REQUEST_CLOSED';
+      } else if (request.responseDeadline && request.responseDeadline <= now) {
+        state = 'RESPONSE_WINDOW_CLOSED';
+      } else {
+        state = 'OPEN';
+      }
+    }
+
+    return {
+      ...match,
+      responseAvailability: {
+        state,
+        canRespond: state === 'OPEN' && hasPendingResponse,
+        ...(request?.responseDeadline
+          ? { responseDeadline: request.responseDeadline.toISOString() }
+          : {}),
+      },
+    };
+  });
 }
 
 export interface CalculateMatchScoreParams {
@@ -158,6 +268,7 @@ async function deliverMatchNotifications(
 ) {
   const now = new Date();
   if (!isRequestOpenForResponses(request, now)) return 0;
+  if (await Reservation.exists({ emergencyRequestId: request._id, status: 'ACTIVE' })) return 0;
 
   const pendingMatches = matches.filter((match) => ['PENDING', 'NOTIFIED'].includes(match.status));
   const bankMatches = donorsOnly
@@ -213,6 +324,9 @@ export async function runMatchingEngine(emergencyRequestId: string, userId: stri
   }
   if (!isAdmin && request.createdBy.toString() !== userId) {
     throw new Error('You do not have access to this request');
+  }
+  if (await Reservation.exists({ emergencyRequestId: request._id, status: 'ACTIVE' })) {
+    return Match.find({ emergencyRequestId: request._id }).sort({ rank: 1, _id: 1 });
   }
 
   // Do not start a search for malformed or already terminal requests. This is
@@ -427,7 +541,7 @@ export async function runMatchingEngine(emergencyRequestId: string, userId: stri
     ? undefined
     : `No eligible resource with sufficient compatible stock was found within ${request.searchRadiusKm} km. The emergency request remains open; expand the search radius or try again when stock changes.`;
   request.responseDeadline = createdMatches.length > 0
-    ? new Date(Date.now() + request.responseTimeoutMinutes * 60 * 1000)
+    ? calculateResponseDeadline(new Date(), request.responseTimeoutMinutes, request.requiredBy)
     : undefined;
   request.matchCount = createdMatches.length;
   if (createdMatches.length > 0 || request.severity !== 'CRITICAL') {
@@ -458,7 +572,7 @@ export async function runMatchingEngine(emergencyRequestId: string, userId: stri
     userRole: 'SYSTEM',
     userName: 'Matching Engine',
     action: 'RUN_MATCHING',
-    entityType: 'EMERGENCY_REQUEST',
+    entityType: 'EmergencyRequest',
     entityId: request._id,
     description: `Ran matching engine for request ${request.requestId}, found ${createdMatches.length} matches.`,
     createdAt: new Date(),
@@ -496,9 +610,16 @@ export async function backfillEligibleDonorMatchNotifications(
   })
     .sort({ createdAt: 1 })
     .limit(Math.min(Math.max(Math.floor(limit), 1), 5000));
+  const requestsWithReservations = new Set(
+    (await Reservation.distinct('emergencyRequestId', {
+      emergencyRequestId: { $in: requests.map((request) => request._id) },
+      status: 'ACTIVE',
+    })).map((id) => id.toString())
+  );
 
   let donorMatchesNotified = 0;
   for (const request of requests) {
+    if (requestsWithReservations.has(request._id.toString())) continue;
     const donorMatches = await Match.find({
       emergencyRequestId: request._id,
       resourceType: 'DONOR',
@@ -529,7 +650,7 @@ export async function getMatchesForRequest(emergencyRequestId: string, userId?: 
 
   // resourceId is intentionally polymorphic in Match, so Mongoose cannot
   // populate it from the schema. Hydrate the resource for the UI explicitly.
-  return Promise.all(matches.map(async (match) => {
+  const hydratedMatches = await Promise.all(matches.map(async (match) => {
     const resource = match.resourceType === 'BLOOD_BANK'
       ? await BloodBank.findById(match.resourceId).select('name city state location operationalStatus isOpen componentCapabilities').lean()
       : await Donor.findById(match.resourceId).select('city state location isAvailable availabilityStatus bloodGroup').lean();
@@ -540,6 +661,7 @@ export async function getMatchesForRequest(emergencyRequestId: string, userId?: 
       [match.resourceType === 'BLOOD_BANK' ? 'bloodBank' : 'donor']: resource,
     };
   }));
+  return addMatchResponseAvailability(hydratedMatches);
 }
 
 export async function recoverStaleMatchingRequests(limit = 5) {
@@ -598,7 +720,10 @@ export async function escalateMatchIfInsufficientStock(matchId: string, userId: 
 
   const request = await EmergencyRequest.findById(match.emergencyRequestId);
   if (!request) throw new Error('Associated emergency request not found');
-  if (!isRequestActiveAndUnexpired(request)) return null;
+  if (
+    !isRequestOpenForResponses(request) ||
+    await Reservation.exists({ emergencyRequestId: request._id, status: 'ACTIVE' })
+  ) return null;
 
   const bloodBank = await BloodBank.findOne({
     _id: match.resourceId,
@@ -640,8 +765,8 @@ export async function escalateMatchIfInsufficientStock(matchId: string, userId: 
 
 export async function respondToMatch(matchId: string, userId: string, accept: boolean, declineReason?: string) {
   await connectToDatabase();
-  
-  const match = await Match.findById(matchId).populate('emergencyRequestId');
+
+  const match = await Match.findById(matchId);
   if (!match) {
     throw new Error('Match not found');
   }
@@ -659,8 +784,12 @@ export async function respondToMatch(matchId: string, userId: string, accept: bo
   if (!request) {
     throw new Error('Associated emergency request not found');
   }
-  if (!isRequestOpenForResponses(request)) {
-    throw new Error('Emergency request is no longer active or has expired');
+  assertResponseWindowOpen(request);
+  if (await Reservation.exists({ emergencyRequestId: request._id, status: 'ACTIVE' })) {
+    throw new InsufficientStockError(
+      'Cannot respond — another resource already has an active reservation',
+      'ACTIVE_RESERVATION'
+    );
   }
 
   const AuditLogModel = getAuditLogModel();
@@ -668,6 +797,7 @@ export async function respondToMatch(matchId: string, userId: string, accept: bo
   if (accept) {
     const session = await mongoose.startSession();
     let reservation: InstanceType<typeof Reservation> | undefined;
+    const actor = { userId, userName: 'Resource User' };
     try {
       await session.withTransaction(async () => {
         const claimedMatch = await Match.findOneAndUpdate(
@@ -682,14 +812,25 @@ export async function respondToMatch(matchId: string, userId: string, accept: bo
         if (!claimedMatch) throw new Error('Match already responded to');
         reservation = await reserveAcceptedMatch(
           claimedMatch._id.toString(),
-          { userId, userName: 'Resource User' },
+          actor,
           session
         );
+        await notifyReservationCreated(reservation, actor, session);
+        await AuditLogModel.create([{
+          userId,
+          userRole: 'RESOURCE',
+          userName: actor.userName,
+          action: 'ACCEPT_MATCH',
+          entityType: 'EmergencyRequest',
+          entityId: request._id,
+          description: `User accepted match ${match._id} for emergency request ${request.requestId}.`,
+          createdAt: new Date(),
+        }], { session });
         match.status = 'RESERVED';
         match.respondedAt = claimedMatch.respondedAt;
       });
     } catch (error) {
-      if (error instanceof InsufficientStockError) {
+      if (error instanceof InsufficientStockError && error.reason !== 'ACTIVE_RESERVATION') {
         const declinedMatch = await Match.findOneAndUpdate(
           {
             _id: match._id,
@@ -715,39 +856,51 @@ export async function respondToMatch(matchId: string, userId: string, accept: bo
       await session.endSession();
     }
     if (!reservation) throw new Error('Reservation transaction did not complete');
-    await notifyReservationCreated(reservation, { userId, userName: 'Resource User' });
-
-    await AuditLogModel.create({
-      userId,
-      userRole: 'RESOURCE',
-      userName: 'Resource User',
-      action: 'ACCEPT_MATCH',
-      entityType: 'MATCH',
-      entityId: match._id,
-      description: `User accepted match ${match._id} for emergency request ${request.requestId}.`,
-      createdAt: new Date(),
-    });
-    
   } else {
-    // DECLINE path — mark current match as declined
-    match.status = 'DECLINED';
-    match.respondedAt = new Date();
-    match.declineReason = declineReason;
-    await match.save();
+    const session = await mongoose.startSession();
+    let declinedMatch: InstanceType<typeof Match> | null = null;
+    try {
+      await session.withTransaction(async () => {
+        const currentRequest = await EmergencyRequest.findById(request._id).session(session);
+        if (!currentRequest) throw new Error('Associated emergency request not found');
+        assertResponseWindowOpen(currentRequest);
+        if (await Reservation.exists({
+          emergencyRequestId: request._id,
+          status: 'ACTIVE',
+        }).session(session)) {
+          throw new InsufficientStockError(
+            'Cannot respond — another resource already has an active reservation',
+            'ACTIVE_RESERVATION'
+          );
+        }
+        declinedMatch = await Match.findOneAndUpdate(
+          {
+            _id: match._id,
+            resourceUserId: userId,
+            status: { $in: ['PENDING', 'NOTIFIED'] },
+          },
+          { $set: { status: 'DECLINED', respondedAt: new Date(), declineReason } },
+          { new: true, session }
+        );
+        if (!declinedMatch) throw new Error('Match already responded to');
 
-    await AuditLogModel.create({
-      userId,
-      userRole: 'RESOURCE',
-      userName: 'Resource User',
-      action: 'DECLINE_MATCH',
-      entityType: 'MATCH',
-      entityId: match._id,
-      description: `User declined match ${match._id} for emergency request ${request.requestId}. Reason: ${declineReason || 'None'}`,
-      createdAt: new Date(),
-    });
-
-    // Escalation: find the next eligible resource, skipping already-declined/cancelled ones
-    await escalateAfterDecline(match, request, userId);
+        await AuditLogModel.create([{
+          userId,
+          userRole: 'RESOURCE',
+          userName: 'Resource User',
+          action: 'DECLINE_MATCH',
+          entityType: 'EmergencyRequest',
+          entityId: request._id,
+          description: `User declined match ${match._id} for emergency request ${request.requestId}. Reason: ${declineReason || 'None'}`,
+          createdAt: new Date(),
+        }], { session });
+      });
+    } finally {
+      await session.endSession();
+    }
+    if (!declinedMatch) throw new Error('Decline transaction did not complete');
+    await escalateAfterDecline(declinedMatch, request, userId);
+    return declinedMatch;
   }
 
   return match;
@@ -762,7 +915,10 @@ async function escalateAfterDecline(
   request: InstanceType<typeof EmergencyRequest>,
   systemUserId: string
 ) {
-  if (!isRequestActiveAndUnexpired(request)) return;
+  if (
+    !isRequestOpenForResponses(request) ||
+    await Reservation.exists({ emergencyRequestId: request._id, status: 'ACTIVE' })
+  ) return;
   const AuditLogModel = getAuditLogModel();
 
   while (true) {
@@ -834,8 +990,8 @@ async function escalateAfterDecline(
       userRole: 'SYSTEM',
       userName: 'Escalation Engine',
       action: 'ESCALATE_TO_NEXT_RESOURCE',
-      entityType: 'MATCH',
-      entityId: promotedMatch._id,
+      entityType: 'EmergencyRequest',
+      entityId: request._id,
       description: `Escalated emergency ${request.requestId} to next resource after decline or insufficient stock. New match: ${promotedMatch._id}`,
       createdAt: new Date(),
     });
@@ -895,7 +1051,7 @@ async function escalateAfterDecline(
     userRole: 'SYSTEM',
     userName: 'Escalation Engine',
     action: 'NO_RESOURCES_AVAILABLE',
-    entityType: 'EMERGENCY_REQUEST',
+    entityType: 'EmergencyRequest',
     entityId: request._id,
     description: `No suitable compatible stock is currently available for emergency ${request.requestId}. Request remains escalated.`,
     createdAt: new Date(),

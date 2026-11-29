@@ -1,7 +1,7 @@
 import type { UserRole } from '@/types';
 import type { EmergencyAlertApi } from '@/lib/alerts/client-state';
 import type { EmergencyAlertItem } from '@/lib/alerts/types';
-import { BLOOD_GROUPS, REQUEST_STATUSES } from '@/lib/engine/compatibility';
+import { BLOOD_GROUPS, COMPONENT_TYPES, REQUEST_STATUSES } from '@/lib/engine/compatibility';
 import { EMERGENCY_ALERT_EVENT_TYPES } from '@/lib/alerts/event-types';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -38,6 +38,9 @@ function isEmergencyAlertItem(value: unknown): value is EmergencyAlertItem {
   const validBloodGroup =
     typeof emergency.bloodGroup === 'string' &&
     (BLOOD_GROUPS as readonly string[]).includes(emergency.bloodGroup);
+  const validComponent =
+    typeof emergency.component === 'string' &&
+    (COMPONENT_TYPES as readonly string[]).includes(emergency.component);
 
   return (
     typeof value.id === 'string' &&
@@ -56,6 +59,7 @@ function isEmergencyAlertItem(value: unknown): value is EmergencyAlertItem {
     validResolutionReason &&
     typeof emergency.requestDisplayId === 'string' &&
     validBloodGroup &&
+    validComponent &&
     typeof emergency.requiredUnits === 'number' &&
     Number.isFinite(emergency.requiredUnits) &&
     typeof emergency.hospitalName === 'string' &&

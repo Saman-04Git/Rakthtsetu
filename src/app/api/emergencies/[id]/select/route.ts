@@ -1,6 +1,6 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
 import { withAuth } from '@/lib/auth/withAuth';
-import { selectAcceptedMatch } from '@/lib/services/response.service';
+import { ResourceSelectionError, selectAcceptedMatch } from '@/lib/services/response.service';
 
 export const POST = withAuth(async (req, context) => {
   try {
@@ -11,7 +11,11 @@ export const POST = withAuth(async (req, context) => {
       success: true,
       data: await selectAcceptedMatch(id, matchId, context.user.userId, context.user.role === 'ADMIN'),
     });
-  } catch (error: any) {
-    return NextResponse.json({ success: false, message: error.message }, { status: 400 });
+  } catch (error) {
+    if (error instanceof ResourceSelectionError) {
+      return NextResponse.json({ success: false, message: error.message }, { status: error.status });
+    }
+    console.error('[Emergency select] Failed to select resource:', error);
+    return NextResponse.json({ success: false, message: 'Unable to select this resource.' }, { status: 500 });
   }
 }, { roles: ['HOSPITAL', 'ADMIN'] });

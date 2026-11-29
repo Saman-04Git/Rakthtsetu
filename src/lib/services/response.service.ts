@@ -2,14 +2,15 @@ import mongoose from 'mongoose';
 import { connectToDatabase } from '@/lib/db/mongodb';
 import { EmergencyRequest } from '@/models/EmergencyRequest';
 import { Match } from '@/models/Match';
+import { Reservation } from '@/models/Reservation';
 import { Escalation } from '@/models/Escalation';
 import { User } from '@/models/User';
 import { createNotification } from './notification.service';
 import { createAuditLog } from './audit.service';
 import { runMatchingEngine } from './matching.service';
 import { updateEmergencyStatus } from './emergency.service';
-import { RequestStatus } from '@/lib/engine/compatibility';
-import { releaseMatchReservation } from './reservation.service';
+import { isValidTransition, RequestStatus } from '@/lib/engine/compatibility';
+import { releaseUnselectedReservations } from './reservation.service';
 import { enqueueEmergencyAlertEvent } from './emergency-alert.service';
 
 async function getRequest(id: string) {
@@ -21,46 +22,132 @@ async function getRequest(id: string) {
 
 export async function selectAcceptedMatch(requestId: string, matchId: string, userId: string, isAdmin = false) {
   await connectToDatabase();
-  let request = await getRequest(requestId);
-  if (!isAdmin && request.createdBy.toString() !== userId) {
-    throw new Error('You do not have access to this request');
+  const session = await mongoose.startSession();
+  let result: {
+    request: InstanceType<typeof EmergencyRequest>;
+    match: InstanceType<typeof Match>;
+    alreadySelected: boolean;
+  } | undefined;
+  try {
+    await session.withTransaction(async () => {
+      const requestQuery = mongoose.Types.ObjectId.isValid(requestId)
+        ? { _id: requestId }
+        : { requestId };
+      const request = await EmergencyRequest.findOne(requestQuery).session(session);
+      if (!request) throw new ResourceSelectionError('Emergency request not found', 404);
+      if (!isAdmin && request.createdBy.toString() !== userId) {
+        throw new ResourceSelectionError('You do not have access to this request', 403);
+      }
+
+      const match = await Match.findOne({
+        _id: matchId,
+        emergencyRequestId: request._id,
+      }).session(session);
+      if (!match) throw new ResourceSelectionError('Match not found for this emergency request', 404);
+
+      if (request.selectedMatchId) {
+        if (
+          request.selectedMatchId.toString() === match._id.toString() &&
+          ['RESERVED', 'PROCESSING', 'IN_TRANSIT', 'FULFILLED'].includes(request.status) &&
+          ['RESERVED', 'FULFILLED'].includes(match.status)
+        ) {
+          result = { request, match, alreadySelected: true };
+          return;
+        }
+        throw new ResourceSelectionError('Another resource has already been selected for this request', 409);
+      }
+
+      if (!['RESPONSES_RECEIVED', 'RESOURCE_SELECTED', 'ESCALATED'].includes(request.status)) {
+        throw new ResourceSelectionError(`Cannot select a resource while request is ${request.status}`, 409);
+      }
+      if (!['ACCEPTED', 'RESERVED'].includes(match.status)) {
+        throw new ResourceSelectionError('Only an accepted and reserved match for this request can be selected', 409);
+      }
+      const activeReservation = await Reservation.findOne({
+        emergencyRequestId: request._id,
+        matchId: match._id,
+        status: 'ACTIVE',
+      }).session(session);
+      if (!activeReservation) {
+        throw new ResourceSelectionError('The accepted match no longer has an active reservation', 409);
+      }
+      const reservationMatchesResource = activeReservation.resourceUserId.toString() === match.resourceUserId.toString() &&
+        (match.resourceType === 'BLOOD_BANK'
+          ? activeReservation.bloodBankId?.toString() === match.resourceId.toString()
+          : activeReservation.donorId?.toString() === match.resourceId.toString());
+      if (!reservationMatchesResource) {
+        throw new ResourceSelectionError('The reservation does not belong to the matched resource', 409);
+      }
+      const outstandingUnits = request.quantity - request.quantityFulfilled;
+      if (activeReservation.units !== outstandingUnits) {
+        throw new ResourceSelectionError('The selected reservation does not cover the remaining requested quantity', 409);
+      }
+
+      const currentStatus = request.status as RequestStatus;
+      if (
+        currentStatus !== 'RESOURCE_SELECTED' &&
+        !isValidTransition(currentStatus, 'RESOURCE_SELECTED')
+      ) {
+        throw new ResourceSelectionError(`Cannot select a resource while request is ${request.status}`, 409);
+      }
+      const claimedRequest = await EmergencyRequest.findOneAndUpdate(
+        {
+          _id: request._id,
+          status: { $in: ['RESPONSES_RECEIVED', 'RESOURCE_SELECTED', 'ESCALATED'] },
+          $or: [{ selectedMatchId: { $exists: false } }, { selectedMatchId: null }],
+        },
+        { $set: { selectedMatchId: match._id, status: 'RESOURCE_SELECTED' } },
+        { returnDocument: 'after', session }
+      );
+      if (!claimedRequest) {
+        throw new ResourceSelectionError('Another resource has already been selected for this request', 409);
+      }
+
+      await releaseUnselectedReservations(
+        request._id.toString(),
+        match._id.toString(),
+        'RESOURCE_NOT_SELECTED',
+        { userId, userName: userId },
+        session
+      );
+      await Match.updateMany(
+        {
+          emergencyRequestId: request._id,
+          _id: { $ne: match._id },
+          status: { $in: ['PENDING', 'NOTIFIED', 'ACCEPTED', 'RESERVED'] },
+        },
+        { $set: { status: 'CANCELLED' } },
+        { session }
+      );
+
+      match.status = 'RESERVED';
+      await match.save({ session });
+      claimedRequest.status = 'RESERVED';
+      await claimedRequest.save({ session });
+      await createAuditLog({
+        userId,
+        userRole: isAdmin ? 'ADMIN' : 'HOSPITAL',
+        userName: userId,
+        action: 'SELECT_RESOURCE',
+        entityType: 'EmergencyRequest',
+        entityId: request._id.toString(),
+        description: `Selected accepted match ${match._id.toString()} and reserved the resource.`,
+        newState: { selectedMatchId: match._id.toString(), status: 'RESERVED' },
+      }, session);
+      result = { request: claimedRequest, match, alreadySelected: false };
+    });
+  } finally {
+    await session.endSession();
   }
-  if (!['RESPONSES_RECEIVED', 'RESOURCE_SELECTED'].includes(request.status)) {
-    throw new Error(`Cannot select a resource while request is ${request.status}`);
+  if (!result) throw new Error('Resource selection transaction did not complete');
+  return result;
+}
+
+export class ResourceSelectionError extends Error {
+  constructor(message: string, readonly status: 403 | 404 | 409) {
+    super(message);
+    this.name = 'ResourceSelectionError';
   }
-  const match = await Match.findOne({ _id: matchId, emergencyRequestId: request._id, status: 'ACCEPTED' });
-  if (!match) throw new Error('Only an accepted match for this request can be selected');
-  const claimedRequest = await EmergencyRequest.findOneAndUpdate(
-    {
-      _id: request._id,
-      status: { $in: ['RESPONSES_RECEIVED', 'RESOURCE_SELECTED'] },
-      selectedMatchId: { $exists: false },
-    },
-    { $set: { selectedMatchId: match._id, status: 'RESOURCE_SELECTED' } },
-    { returnDocument: 'after' }
-  );
-  if (!claimedRequest) {
-    throw new Error('Another resource has already been selected for this request');
-  }
-  request = claimedRequest;
-  const cancelledMatches = await Match.find(
-    { emergencyRequestId: request._id, _id: { $ne: match._id }, status: { $in: ['PENDING', 'NOTIFIED', 'ACCEPTED'] } }
-  ).select('_id');
-  await Match.updateMany(
-    { _id: { $in: cancelledMatches.map((candidate) => candidate._id) } },
-    { $set: { status: 'CANCELLED' } }
-  );
-  await Promise.all(cancelledMatches.map((candidate) => releaseMatchReservation(candidate._id.toString(), 'RESOURCE_NOT_SELECTED', { userId, userName: userId })));
-  await updateEmergencyStatus(request._id.toString(), 'RESERVED', userId);
-  match.status = 'RESERVED';
-  await match.save();
-  await createAuditLog({
-    userId, userRole: 'HOSPITAL', userName: userId, action: 'SELECT_RESOURCE',
-    entityType: 'EmergencyRequest', entityId: request._id.toString(),
-    description: `Selected accepted match ${match._id.toString()} and reserved the resource.`,
-    newState: { selectedMatchId: match._id.toString(), status: 'RESERVED' },
-  });
-  return { request: await EmergencyRequest.findById(request._id), match };
 }
 
 export async function advanceResponseWorkflow(

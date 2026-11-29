@@ -504,7 +504,7 @@ test('expired emergencies resolve active and acknowledged alerts and suppress de
     expiryRecipientIdStrings
   );
 
-  const firstDelivery = await processEmergencyAlertOutboxBatch(2);
+  const firstDelivery = await processEmergencyAlertOutboxBatch(2, emergency._id.toString());
   assert.equal(firstDelivery.delivered, 2);
 
   const deliveredAlerts = await EmergencyAlert.find({
@@ -515,6 +515,14 @@ test('expired emergencies resolve active and acknowledged alerts and suppress de
   await EmergencyAlert.updateOne(
     { _id: deliveredAlerts[1]._id },
     { $set: { status: 'ACKNOWLEDGED', acknowledgedAt: new Date() } }
+  );
+  assert.equal(
+    await EmergencyAlert.countDocuments({ emergencyId: emergency._id, status: 'ACTIVE' }),
+    1
+  );
+  assert.equal(
+    await EmergencyAlert.countDocuments({ emergencyId: emergency._id, status: 'ACKNOWLEDGED' }),
+    1
   );
   await EmergencyRequest.updateOne(
     { _id: emergency._id },
@@ -532,7 +540,7 @@ test('expired emergencies resolve active and acknowledged alerts and suppress de
     userId: { $in: expiryRecipientIds },
   });
 
-  const expiredDelivery = await processEmergencyAlertOutboxBatch(10);
+  const expiredDelivery = await processEmergencyAlertOutboxBatch(10, emergency._id.toString());
   assert.equal(expiredDelivery.delivered, 0);
   assert.equal(expiredDelivery.claimed, 0);
   const suppressedDelayed = await EmergencyAlertOutbox.findById(delayedOutbox._id);
@@ -559,7 +567,7 @@ test('expired emergencies resolve active and acknowledged alerts and suppress de
     { _id: delayedOutbox._id },
     { $set: { status: 'RETRY', availableAt: new Date() } }
   );
-  await processEmergencyAlertOutboxBatch(10);
+  await processEmergencyAlertOutboxBatch(10, emergency._id.toString());
   assert.equal(await EmergencyAlert.countDocuments({ emergencyId: emergency._id }), deliveredAlerts.length);
   assert.equal(
     await EmergencyAlert.countDocuments({
@@ -586,7 +594,7 @@ test('expired emergencies resolve active and acknowledged alerts and suppress de
     { _id: previouslyDelivered._id },
     { $set: { status: 'RETRY', availableAt: new Date() } }
   );
-  await processEmergencyAlertOutboxBatch(10);
+  await processEmergencyAlertOutboxBatch(10, emergency._id.toString());
   assert.equal(await EmergencyAlert.countDocuments({ emergencyId: emergency._id }), deliveredAlerts.length);
   assert.equal(
     await EmergencyAlert.countDocuments({
@@ -651,9 +659,12 @@ test('timeout escalation and no-resource matching produce deterministic events',
   const hospitalUser = await makeUser('HOSPITAL', 'events-owner');
   await makeUser('ADMIN', 'events-admin');
   const hospital = await makeHospital(hospitalUser._id, 'events-owner');
+  hospital.location = { type: 'Point', coordinates: [140, 70] };
+  await hospital.save();
   const emergency = await makeCriticalRequest(hospitalUser, hospital, 'events');
 
   emergency.component = 'FFP';
+  emergency.searchRadiusKm = 1;
   emergency.status = 'RESOURCES_NOTIFIED';
   emergency.responseDeadline = new Date(Date.now() - 1000);
   await emergency.save();

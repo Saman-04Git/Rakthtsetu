@@ -545,8 +545,13 @@ test('donor availability survives API reloads and reservation release preserves 
       { availabilityStatus: 'AVAILABLE' }
     );
     const request = await makeRequest(hospital, hospitalUser._id, 'availability-reservation');
+    request.quantity = 1;
+    await request.save();
     const match = await makeMatch(request, donorUser._id, donor._id, 'availability-reservation', 'DONOR', 'ACCEPTED');
+    match.availableQuantity = 1;
+    await match.save();
     const reservation = await reserveAcceptedMatch(match._id.toString(), { userId: donorUser._id.toString(), userName: donorUser.name });
+    assert.equal(reservation.units, 1);
     assert.equal((await Donor.findById(donor._id))?.availabilityStatus, 'TEMPORARILY_UNAVAILABLE');
 
     const userChoice = await callApi(

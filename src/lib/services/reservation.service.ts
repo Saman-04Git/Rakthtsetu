@@ -48,16 +48,36 @@ async function reserveAcceptedMatchInTransaction(
   const existing = await Reservation.findOne({ emergencyRequestId: request._id, matchId: match._id }).session(session);
   if (existing) return { reservation: existing, created: false };
 
+  if (request.selectedMatchId && request.selectedMatchId.toString() !== match._id.toString()) {
+    throw new Error('A different resource has already been selected for this request');
+  }
+  const activeReservations = await Reservation.find({
+    emergencyRequestId: request._id,
+    status: 'ACTIVE',
+  }).select('units').session(session).lean();
+  const activeUnits = activeReservations.reduce((total, reservation) => total + reservation.units, 0);
+  const unitsRemaining = request.quantity - request.quantityFulfilled;
+  if (activeUnits > 0) {
+    throw new InsufficientStockError('Cannot accept — another resource already has an active reservation');
+  }
+  if (unitsRemaining < 1) {
+    throw new InsufficientStockError('Cannot accept — the requested quantity is already fulfilled');
+  }
+
   if (match.resourceType === 'DONOR') {
+    if (unitsRemaining !== 1) {
+      throw new InsufficientStockError('Cannot accept — a donor reservation can cover only one requested unit');
+    }
     const donorProfile = await Donor.findOne({
       _id: match.resourceId,
+      userId: match.resourceUserId,
       isAvailable: true,
       availabilityStatus: { $nin: ['UNAVAILABLE', 'TEMPORARILY_UNAVAILABLE'] },
       emergencyNotificationsEnabled: true,
     }).session(session);
     if (!donorProfile) throw new Error('Donor is no longer operationally available');
     const donor = await Donor.findOneAndUpdate(
-      { _id: match.resourceId, isAvailable: true, availabilityStatus: { $nin: ['UNAVAILABLE', 'TEMPORARILY_UNAVAILABLE'] }, emergencyNotificationsEnabled: true },
+      { _id: match.resourceId, userId: match.resourceUserId, isAvailable: true, availabilityStatus: { $nin: ['UNAVAILABLE', 'TEMPORARILY_UNAVAILABLE'] }, emergencyNotificationsEnabled: true },
       { $set: { isAvailable: false, availabilityStatus: 'TEMPORARILY_UNAVAILABLE' } },
       { new: true, session }
     );
@@ -76,15 +96,24 @@ async function reserveAcceptedMatchInTransaction(
     match.reservedQuantity = 1;
     match.status = 'RESERVED';
     await match.save({ session });
+    request.responseCount += 1;
+    if (!request.firstResponseAt) request.firstResponseAt = now;
+    if (request.status === 'RESOURCES_NOTIFIED' || request.status === 'ESCALATED') {
+      request.status = 'RESPONSES_RECEIVED';
+    }
+    await request.save({ session });
     return { reservation, created: true };
   }
 
-  const bloodBank = await BloodBank.findById(match.resourceId).session(session);
+  const bloodBank = await BloodBank.findOne({
+    _id: match.resourceId,
+    userId: match.resourceUserId,
+  }).session(session);
   if (!bloodBank || bloodBank.operationalStatus === 'UNAVAILABLE' || bloodBank.operationalStatus === 'CLOSED') {
     throw new Error('Blood bank is no longer operationally available');
   }
 
-  const units = Math.max(1, request.quantity - request.quantityFulfilled);
+  const units = unitsRemaining;
   const inventoryItem = await findAllocatableInventory(
     bloodBank._id.toString(),
     request.bloodGroup as BloodGroup,
@@ -133,6 +162,12 @@ async function reserveAcceptedMatchInTransaction(
   match.reservedQuantity = units;
   match.status = 'RESERVED';
   await match.save({ session });
+  request.responseCount += 1;
+  if (!request.firstResponseAt) request.firstResponseAt = now;
+  if (request.status === 'RESOURCES_NOTIFIED' || request.status === 'ESCALATED') {
+    request.status = 'RESPONSES_RECEIVED';
+  }
+  await request.save({ session });
   return { reservation, created: true };
 }
 
@@ -191,29 +226,54 @@ export async function releaseRequestReservations(
   emergencyRequestId: string,
   reason: string,
   actor: { userId: string; userName: string },
-  scope?: { bloodBankId: string; reservationIds: string[] }
+  scope?: { bloodBankId: string; reservationIds: string[] },
+  session?: mongoose.ClientSession
 ) {
   await connectToDatabase();
-  const session = await mongoose.startSession();
   let reservations: InstanceType<typeof Reservation>[] = [];
+  const releaseInTransaction = async (transaction: mongoose.ClientSession) => {
+    reservations = await Reservation.find({
+      emergencyRequestId,
+      status: 'ACTIVE',
+      ...(scope
+        ? {
+            bloodBankId: scope.bloodBankId,
+            _id: { $in: scope.reservationIds },
+          }
+        : {}),
+    }).session(transaction);
+    for (const reservation of reservations) {
+      await releaseReservationInTransaction(reservation, reason, actor, transaction);
+    }
+  };
+  if (session) {
+    await releaseInTransaction(session);
+    return reservations;
+  }
+
+  const transaction = await mongoose.startSession();
   try {
-    await session.withTransaction(async () => {
-      reservations = await Reservation.find({
-        emergencyRequestId,
-        status: 'ACTIVE',
-        ...(scope
-          ? {
-              bloodBankId: scope.bloodBankId,
-              _id: { $in: scope.reservationIds },
-            }
-          : {}),
-      }).session(session);
-      for (const reservation of reservations) {
-        await releaseReservationInTransaction(reservation, reason, actor, session);
-      }
-    });
+    await transaction.withTransaction(async () => releaseInTransaction(transaction));
   } finally {
-    await session.endSession();
+    await transaction.endSession();
+  }
+  return reservations;
+}
+
+export async function releaseUnselectedReservations(
+  emergencyRequestId: string,
+  selectedMatchId: string,
+  reason: string,
+  actor: { userId: string; userName: string },
+  session: mongoose.ClientSession
+) {
+  const reservations = await Reservation.find({
+    emergencyRequestId,
+    matchId: { $ne: selectedMatchId },
+    status: 'ACTIVE',
+  }).session(session);
+  for (const reservation of reservations) {
+    await releaseReservationInTransaction(reservation, reason, actor, session);
   }
   return reservations;
 }
@@ -296,9 +356,38 @@ export async function fulfillRequestReservations(
   session?: mongoose.ClientSession
 ) {
   await connectToDatabase();
-  const reservationsQuery = Reservation.find({ emergencyRequestId, status: 'ACTIVE' });
+  const requestQuery = EmergencyRequest.findById(emergencyRequestId);
+  if (session) requestQuery.session(session);
+  const request = await requestQuery;
+  if (!request?.selectedMatchId) {
+    throw new Error('A resource must be selected before its reservation can be fulfilled');
+  }
+  const selectedMatchQuery = Match.findOne({
+    _id: request.selectedMatchId,
+    emergencyRequestId: request._id,
+    status: 'RESERVED',
+  });
+  if (session) selectedMatchQuery.session(session);
+  const selectedMatch = await selectedMatchQuery;
+  if (!selectedMatch) throw new Error('The selected match is not reserved for this request');
+  const reservationsQuery = Reservation.find({
+    emergencyRequestId: request._id,
+    matchId: request.selectedMatchId,
+    status: 'ACTIVE',
+  });
   if (session) reservationsQuery.session(session);
   const reservations = await reservationsQuery;
+  if (reservations.length !== 1) {
+    throw new Error('The selected resource does not have exactly one active reservation');
+  }
+  const reservation = reservations[0];
+  const reservationMatchesResource = reservation.resourceUserId.toString() === selectedMatch.resourceUserId.toString() &&
+    (selectedMatch.resourceType === 'BLOOD_BANK'
+      ? reservation.bloodBankId?.toString() === selectedMatch.resourceId.toString()
+      : reservation.donorId?.toString() === selectedMatch.resourceId.toString());
+  if (!reservationMatchesResource) {
+    throw new Error('The selected reservation does not belong to its matched resource');
+  }
   for (const reservation of reservations) {
     const allocations = getInventoryAllocations(reservation);
     for (const allocation of allocations) {

@@ -318,8 +318,9 @@ export async function resolveEmergencyAlerts(
   }
 }
 
-async function resolveExpiredEmergencyAlerts(): Promise<void> {
+async function resolveExpiredEmergencyAlerts(emergencyId?: string): Promise<void> {
   const activeEmergencyIds = await EmergencyAlert.distinct('emergencyId', {
+    ...(emergencyId ? { emergencyId } : {}),
     status: { $in: ['ACTIVE', 'ACKNOWLEDGED'] },
   });
   if (activeEmergencyIds.length === 0) return;
@@ -589,10 +590,11 @@ async function deliverClaimedOutbox(
 }
 
 export async function processEmergencyAlertOutboxBatch(
-  batchSize = 25
+  batchSize = 25,
+  emergencyId?: string
 ): Promise<{ claimed: number; delivered: number; retried: number; suppressed: number }> {
   await connectToDatabase();
-  await resolveExpiredEmergencyAlerts();
+  await resolveExpiredEmergencyAlerts(emergencyId);
   const counters = { claimed: 0, delivered: 0, retried: 0, suppressed: 0 };
   const limit = Math.max(1, Math.min(100, Math.trunc(batchSize)));
 
@@ -601,6 +603,7 @@ export async function processEmergencyAlertOutboxBatch(
     const leaseToken = randomUUID();
     const claimed = await EmergencyAlertOutbox.findOneAndUpdate(
       {
+        ...(emergencyId ? { emergencyId } : {}),
         $or: [
           { status: { $in: ['PENDING', 'RETRY'] }, availableAt: { $lte: now } },
           { status: 'PROCESSING', leaseUntil: { $lte: now } },

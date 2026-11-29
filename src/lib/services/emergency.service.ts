@@ -11,6 +11,7 @@ import {
   enqueueEmergencyAlertEvent,
   resolveEmergencyAlerts,
 } from '@/lib/services/emergency-alert.service';
+import { requireGeoLocation } from '@/lib/utils/location';
 
 export async function createEmergencyRequest(data: any, hospitalId: string, userId: string, submissionKey: string) {
   await connectToDatabase();
@@ -27,6 +28,7 @@ export async function createEmergencyRequest(data: any, hospitalId: string, user
   if (!hospital) {
     throw new Error('Hospital not found');
   }
+  const location = requireGeoLocation(hospital.location);
 
   const requestId = generateRequestId();
 
@@ -36,7 +38,7 @@ export async function createEmergencyRequest(data: any, hospitalId: string, user
     submissionKey,
     hospitalId: hospital._id,
     createdBy: userId,
-    location: hospital.location,
+    location,
     address: hospital.address,
     city: hospital.city,
     status: 'CREATED',
@@ -239,6 +241,7 @@ export async function updateEmergencyStatus(id: string, newStatus: RequestStatus
 
       if (newStatus === 'FULFILLED') {
         current.fulfilledAt = new Date();
+        current.quantityFulfilled = current.quantity;
       } else if (newStatus === 'CANCELLED') {
         current.cancelledAt = new Date();
         if (reason) current.cancellationReason = reason;
@@ -250,16 +253,21 @@ export async function updateEmergencyStatus(id: string, newStatus: RequestStatus
       if (['CANCELLED', 'EXPIRED', 'FULFILLED'].includes(newStatus)) {
         await resolveEmergencyAlerts(current._id.toString(), newStatus, session);
       }
+      if (newStatus === 'CANCELLED' || newStatus === 'EXPIRED') {
+        await releaseRequestReservations(
+          current._id.toString(),
+          reason || newStatus,
+          { userId, userName: userId },
+          undefined,
+          session
+        );
+      } else if (newStatus === 'FULFILLED') {
+        await fulfillRequestReservations(current._id.toString(), { userId, userName: userId }, session);
+      }
       request = current;
     });
   } finally {
     await session.endSession();
-  }
-
-  if (newStatus === 'CANCELLED' || newStatus === 'EXPIRED') {
-    await releaseRequestReservations(request._id.toString(), reason || newStatus, { userId, userName: userId });
-  } else if (newStatus === 'FULFILLED') {
-    await fulfillRequestReservations(request._id.toString(), { userId, userName: userId });
   }
 
   await createAuditLog({

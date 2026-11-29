@@ -5,6 +5,7 @@ import { Circle, MapContainer, Marker, Popup, TileLayer, useMap } from 'react-le
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { LocateFixed, MapPin, Navigation, RefreshCw, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { getValidGeoLocation, isValidGeoCoordinates } from '@/lib/utils/location';
 
 type Resource = {
   id: string; type: 'BLOOD_BANK' | 'DONOR'; name: string; bloodGroup?: string; component?: string;
@@ -13,7 +14,6 @@ type Resource = {
   verificationLabel: string; score: number; inventory?: Array<{ bloodGroup: string; component: string; availableUnits: number }>;
 };
 type Center = { lat: number; lng: number };
-const DEFAULT_CENTER: Center = { lat: 19.076, lng: 72.8777 };
 const RADII = [10, 25, 50, 100];
 
 const markerIcon = (type: Resource['type'], selected: boolean) => L.divIcon({
@@ -29,17 +29,21 @@ function Recenter({ center }: { center: Center }) {
 }
 
 export default function ResourceMap({ emergencyId }: { emergencyId?: string }) {
-  const [center, setCenter] = useState(DEFAULT_CENTER);
+  const [center, setCenter] = useState<Center | null>(null);
   const [resources, setResources] = useState<Resource[]>([]);
   const [radius, setRadius] = useState(10);
   const [bloodGroup, setBloodGroup] = useState('ALL');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [locating, setLocating] = useState(false);
   const [error, setError] = useState('');
+  const [locationLoading, setLocationLoading] = useState(Boolean(emergencyId));
+  const [locationError, setLocationError] = useState(
+    emergencyId ? '' : 'Location unavailable. Use your device location to view nearby resources.'
+  );
   const [selected, setSelected] = useState<Resource | null>(null);
   const [meta, setMeta] = useState<{ radiusState?: string; nextRadiusKm?: number | null; availableCount?: number } | null>(null);
 
-  const loadResources = useCallback(async (position = center, nextRadius = radius) => {
+  const loadResources = useCallback(async (position: Center, nextRadius: number) => {
     setLoading(true); setError('');
     try {
       const query = new URLSearchParams({ lat: String(position.lat), lng: String(position.lng), radiusKm: String(nextRadius) });
@@ -48,40 +52,97 @@ export default function ResourceMap({ emergencyId }: { emergencyId?: string }) {
       const response = await fetch(`/api/resources/nearby?${query}`);
       const result = await response.json();
       if (!response.ok || !result.success) throw new Error(result.message || 'Unable to load resources');
-      setResources(result.data); setMeta(result.meta);
+      const validResources = Array.isArray(result.data)
+        ? result.data.filter((resource: Resource) => isValidGeoCoordinates([resource.lng, resource.lat]))
+        : [];
+      setResources(validResources);
+      setMeta(result.meta);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load resources');
     } finally { setLoading(false); }
-  }, [bloodGroup, center, radius, emergencyId]);
-
-  useEffect(() => { void loadResources(); }, [loadResources]);
+  }, [bloodGroup, emergencyId]);
 
   useEffect(() => {
-    if (!emergencyId) return;
-    fetch(`/api/emergencies/${emergencyId}`)
+    if (!center) {
+      setResources([]);
+      setLoading(false);
+      return;
+    }
+    void loadResources(center, radius);
+  }, [center, loadResources, radius]);
+
+  useEffect(() => {
+    if (!emergencyId) {
+      setCenter(null);
+      setResources([]);
+      setMeta(null);
+      setSelected(null);
+      setLocationLoading(false);
+      setLocationError('Location unavailable. Use your device location to view nearby resources.');
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    setCenter(null);
+    setResources([]);
+    setMeta(null);
+    setSelected(null);
+    setLocationLoading(true);
+    setLocationError('');
+    fetch(`/api/emergencies/${emergencyId}`, { signal: controller.signal })
       .then((response) => response.json())
       .then((result) => {
-        const coordinates = result?.data?.location?.coordinates;
-        if (result?.success && Array.isArray(coordinates) && coordinates.length === 2) {
-          const next = { lat: Number(coordinates[1]), lng: Number(coordinates[0]) };
-          setCenter(next);
+        if (!active) return;
+        const location = result?.success ? getValidGeoLocation(result.data?.location) : null;
+        if (!location) {
+          setLocationError('Location unavailable. The emergency does not have valid coordinates.');
+          return;
         }
+        setCenter({ lat: location.coordinates[1], lng: location.coordinates[0] });
       })
-      .catch(() => setError('Unable to load the emergency location. Showing fallback location.'));
+      .catch(() => {
+        if (active) setLocationError('Location unavailable. Unable to load the emergency location.');
+      })
+      .finally(() => {
+        if (active) setLocationLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [emergencyId]);
 
   const locate = () => {
-    if (!navigator.geolocation) { setError('Location is not supported. Showing Mumbai fallback.'); return; }
+    if (emergencyId) return;
+    if (!navigator.geolocation) {
+      setLocationError('Location unavailable. Browser location is not supported.');
+      return;
+    }
+    setLocationError('');
     setLocating(true);
     navigator.geolocation.getCurrentPosition(
-      ({ coords }) => { const next = { lat: coords.latitude, lng: coords.longitude }; setCenter(next); setLocating(false); void loadResources(next, radius); },
-      () => { setError('Location permission was unavailable. Showing Mumbai fallback.'); setLocating(false); },
+      ({ coords }) => {
+        const point = [coords.longitude, coords.latitude];
+        if (!isValidGeoCoordinates(point)) {
+          setLocationError('Location unavailable. The device returned invalid coordinates.');
+        } else {
+          setLocationError('');
+          setCenter({ lat: coords.latitude, lng: coords.longitude });
+        }
+        setLocating(false);
+      },
+      () => {
+        setLocationError('Location unavailable. Allow browser location access to view nearby resources.');
+        setLocating(false);
+      },
       { enableHighAccuracy: true, timeout: 8000 }
     );
   };
   const expand = () => {
     const next = meta?.nextRadiusKm;
-    if (next) { setRadius(next); void loadResources(center, next); }
+    if (next && center) setRadius(next);
   };
   const visible = useMemo(() => resources.filter((resource) => bloodGroup === 'ALL' || resource.bloodGroup === bloodGroup || resource.type === 'BLOOD_BANK'), [bloodGroup, resources]);
 
@@ -91,21 +152,30 @@ export default function ResourceMap({ emergencyId }: { emergencyId?: string }) {
         <div><div className="flex items-center gap-2"><MapPin className="h-5 w-5 text-red-500" /><h1 className="text-xl font-bold">Live resource map</h1></div><p className="mt-1 text-xs text-muted-foreground">Verified availability near your emergency location · OpenStreetMap</p></div>
         <div className="flex flex-wrap items-center gap-2">
           <select value={bloodGroup} onChange={(event) => setBloodGroup(event.target.value)} className="rounded-md border bg-background px-3 py-2 text-sm"><option value="ALL">All blood groups</option>{['A+','A-','B+','B-','AB+','AB-','O+','O-'].map((group) => <option key={group}>{group}</option>)}</select>
-          <select value={radius} onChange={(event) => { const next = Number(event.target.value); setRadius(next); void loadResources(center, next); }} className="rounded-md border bg-background px-3 py-2 text-sm">{RADII.map((value) => <option key={value} value={value}>{value} km radius</option>)}</select>
-          <button onClick={locate} className="primary-action inline-flex items-center gap-2 rounded-md bg-primary px-3 py-2 text-sm font-medium text-white">{locating ? <RefreshCw className="h-4 w-4 animate-spin" /> : <LocateFixed className="h-4 w-4" />} Use my location</button>
+          <select value={radius} disabled={!center} onChange={(event) => setRadius(Number(event.target.value))} className="rounded-md border bg-background px-3 py-2 text-sm disabled:opacity-50">{RADII.map((value) => <option key={value} value={value}>{value} km radius</option>)}</select>
+          {!emergencyId && <button onClick={locate} disabled={locating} className="primary-action inline-flex items-center gap-2 rounded-md bg-primary px-3 py-2 text-sm font-medium text-white disabled:opacity-50">{locating ? <RefreshCw className="h-4 w-4 animate-spin" /> : <LocateFixed className="h-4 w-4" />} Use my location</button>}
         </div>
       </div>
+      {locationError && <div role="status" className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm text-amber-700">{locationError}</div>}
       {error && <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm text-amber-700">{error}</div>}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
         <div className="relative min-h-[420px] overflow-hidden rounded-xl border border-border bg-muted">
-          <MapContainer center={[center.lat, center.lng]} zoom={11} style={{ height: '100%', minHeight: 420, width: '100%' }} scrollWheelZoom>
-            <Recenter center={center} />
-            <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-            <Circle center={[center.lat, center.lng]} radius={radius * 1000} pathOptions={{ color: '#e60000', fillColor: '#fcd2d0', fillOpacity: 0.18, weight: 2 }} />
-            <Marker position={[center.lat, center.lng]} icon={L.divIcon({ className: '', html: '<div style="width:18px;height:18px;border-radius:50%;background:#e60000;border:4px solid white;box-shadow:0 0 0 8px rgba(230,0,0,.14)"></div>', iconSize: [18, 18], iconAnchor: [9, 9] })}><Popup>Emergency location</Popup></Marker>
-            {visible.map((resource) => <Marker key={resource.id} position={[resource.lat, resource.lng]} icon={markerIcon(resource.type, selected?.id === resource.id)} eventHandlers={{ click: () => setSelected(resource) }}><Popup><strong>{resource.name}</strong><br />{resource.distanceKm} km · {resource.availability.toLowerCase()}</Popup></Marker>)}
-          </MapContainer>
-          <div className="absolute left-3 top-3 z-[1000] rounded-md bg-card/95 px-3 py-2 text-xs shadow"><span className="font-semibold">{visible.length}</span> resources · {meta?.availableCount || 0} available</div>
+          {center ? (
+            <>
+              <MapContainer center={[center.lat, center.lng]} zoom={11} style={{ height: '100%', minHeight: 420, width: '100%' }} scrollWheelZoom>
+                <Recenter center={center} />
+                <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+                <Circle center={[center.lat, center.lng]} radius={radius * 1000} pathOptions={{ color: '#e60000', fillColor: '#fcd2d0', fillOpacity: 0.18, weight: 2 }} />
+                <Marker position={[center.lat, center.lng]} icon={L.divIcon({ className: '', html: '<div style="width:18px;height:18px;border-radius:50%;background:#e60000;border:4px solid white;box-shadow:0 0 0 8px rgba(230,0,0,.14)"></div>', iconSize: [18, 18], iconAnchor: [9, 9] })}><Popup>{emergencyId ? 'Emergency location' : 'Your location'}</Popup></Marker>
+                {visible.map((resource) => <Marker key={resource.id} position={[resource.lat, resource.lng]} icon={markerIcon(resource.type, selected?.id === resource.id)} eventHandlers={{ click: () => setSelected(resource) }}><Popup><strong>{resource.name}</strong><br />{resource.distanceKm} km · {resource.availability.toLowerCase()}</Popup></Marker>)}
+              </MapContainer>
+              <div className="absolute left-3 top-3 z-[1000] rounded-md bg-card/95 px-3 py-2 text-xs shadow"><span className="font-semibold">{visible.length}</span> resources · {meta?.availableCount || 0} available</div>
+            </>
+          ) : (
+            <div role="status" className="flex h-full min-h-[420px] items-center justify-center p-6 text-center text-sm text-muted-foreground">
+              {locationLoading ? 'Loading emergency location...' : 'Location unavailable'}
+            </div>
+          )}
         </div>
         <aside className="flex min-h-0 flex-col rounded-xl border border-border bg-card">
           <div className="flex items-center justify-between border-b p-4"><div><h2 className="font-semibold">Nearby resources</h2><p className="text-xs text-muted-foreground">{meta?.radiusState === 'EXPAND_AVAILABLE' ? `No results yet · expand to ${meta.nextRadiusKm} km` : `Sorted by score and distance`}</p></div><SlidersHorizontal className="h-4 w-4 text-muted-foreground" /></div>

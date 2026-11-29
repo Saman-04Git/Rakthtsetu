@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isValidGeoCoordinates } from '@/lib/utils/location';
 
 export const loginSchema = z.object({
   email: z.string().email('Invalid email address'),
@@ -16,7 +17,10 @@ export const registerSchema = z.object({
 
 const locationSchema = z.object({
   type: z.literal('Point').default('Point'),
-  coordinates: z.array(z.number()).length(2),
+  coordinates: z.array(z.number()).length(2).refine(
+    isValidGeoCoordinates,
+    'Coordinates must be valid [longitude, latitude] values.'
+  ),
 });
 
 /**

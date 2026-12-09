@@ -68,6 +68,8 @@ const CITY_COORDS: Record<string, Coordinates> = {
   solapur:     { lat: 17.6805, lng: 75.9064 },
   hubli:       { lat: 15.3647, lng: 75.1240 },
   dharwad:     { lat: 15.4589, lng: 75.0078 },
+  belagavi:    { lat: 15.8497, lng: 74.4977 },
+  belgaum:     { lat: 15.8497, lng: 74.4977 },
   bareilly:    { lat: 28.3670, lng: 79.4304 },
   mysore:      { lat: 12.2958, lng: 76.6394 },
   mysuru:      { lat: 12.2958, lng: 76.6394 },

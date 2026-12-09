@@ -18,10 +18,11 @@ export async function POST(req: NextRequest) {
     if (!validation.success) return validation.response;
 
     const { email, password } = validation.data;
+    const normalizedEmail = email.trim().toLowerCase();
 
     await connectToDatabase();
 
-    const user = await User.findOne({ email }).select('+password');
+    const user = await User.findOne({ email: normalizedEmail }).select('+password');
     if (!user || !(await comparePasswords(password, user.password))) {
       return NextResponse.json(
         { success: false, message: 'Invalid email or password.' },

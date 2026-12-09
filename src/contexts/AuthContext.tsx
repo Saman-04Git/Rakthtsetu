@@ -238,7 +238,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await refreshUser();
         return { success: true };
       }
-      return { success: false, message: data.message };
+      const fieldErrors = data.errors
+        ? Object.entries(data.errors as Record<string, string[]>)
+            .flatMap(([field, messages]) =>
+              (messages as string[]).map((message) => `${field}: ${message}`)
+            )
+            .join(' ')
+        : '';
+      return {
+        success: false,
+        message: fieldErrors || data.message || 'Registration failed. Please try again.',
+      };
     } catch {
       return { success: false, message: 'Network error. Please try again.' };
     }

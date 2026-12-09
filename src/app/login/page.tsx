@@ -41,7 +41,13 @@ function LoginForm() {
           if (verificationStatus === 'PENDING') {
             setInfo('Your account is pending admin verification. You can view your dashboard but some features may be restricted.');
           }
-          const destination = callbackUrl || (role === 'DONOR' ? '/donor' : '/command-center');
+          const roleDestination = role === 'DONOR' ? '/donor' : '/command-center';
+          const callbackAllowed =
+            role !== 'ADMIN' &&
+            callbackUrl &&
+            (callbackUrl === roleDestination ||
+              callbackUrl.startsWith(`/${role?.toLowerCase()}`));
+          const destination = callbackAllowed ? callbackUrl : roleDestination;
           router.push(destination);
         } else {
           router.push(callbackUrl || '/command-center');
